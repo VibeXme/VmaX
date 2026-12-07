@@ -332,6 +332,8 @@ struct HostRuntimeControls {
     connected: Arc<AtomicBool>,
     force_idr: Arc<AtomicBool>,
     force_intra_refresh: Arc<AtomicU32>,
+    /// Sentinel `u32::MAX` means no pending reference invalidation.
+    invalidate_after_frame_id: Arc<AtomicU32>,
     target_bitrate_bps: Arc<AtomicU32>,
     /// Video waiting in the pacer and the QUIC send buffer. When it reaches its
     /// ceiling, encoding another frame only adds to it, and a dropped encoded
@@ -766,6 +768,8 @@ async fn spawn_host_capture_thread(
             let mut current_bitrate = max_bps;
             let mut next_bitrate_retry = Instant::now();
             let mut forced_refresh_frames = 0;
+            let mut recent_encoded: std::collections::VecDeque<(u32, u64)> =
+                std::collections::VecDeque::with_capacity(16);
             let mut encoder = {
                 let cap_ref = match capturer.as_ref() {
                     Some(c) => c,
@@ -1297,11 +1301,44 @@ async fn spawn_host_capture_thread(
                 if valid_frame {
                     if controls.force_idr.swap(false, Ordering::AcqRel) || discontinuity {
                         controls.force_intra_refresh.store(0, Ordering::Release);
+                        controls
+                            .invalidate_after_frame_id
+                            .store(u32::MAX, Ordering::Release);
                         forced_refresh_frames = 0;
+                        recent_encoded.clear();
                         enc.force_keyframe();
                     } else {
+                        let good_id = controls
+                            .invalidate_after_frame_id
+                            .swap(u32::MAX, Ordering::AcqRel);
                         let refresh_frames = controls.force_intra_refresh.swap(0, Ordering::AcqRel);
-                        if refresh_frames > 0 {
+                        let mut rpi_handled = false;
+                        if good_id != u32::MAX
+                            && recent_encoded.iter().any(|&(fid, _)| fid == good_id)
+                        {
+                            let lost_ts: Vec<u64> = recent_encoded
+                                .iter()
+                                .filter_map(|&(fid, ts)| {
+                                    let diff = fid.wrapping_sub(good_id);
+                                    if diff > 0 && diff <= 16 {
+                                        Some(ts)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect();
+                            if !lost_ts.is_empty()
+                                && lost_ts.len() <= 3
+                                && enc.invalidate_ref_frames(&lost_ts)
+                            {
+                                recent_encoded.retain(|&(fid, _)| {
+                                    let diff = fid.wrapping_sub(good_id);
+                                    diff == 0 || diff > 16
+                                });
+                                rpi_handled = true;
+                            }
+                        }
+                        if !rpi_handled && refresh_frames > 0 {
                             forced_refresh_frames = refresh_frames;
                             enc.request_intra_refresh(refresh_frames);
                         }
@@ -1344,6 +1381,13 @@ async fn spawn_host_capture_thread(
                             };
                             telemetry.on_frame_meta(meta);
                             telemetry.bitrate.add(au.payload.len(), Instant::now());
+                            if au.is_keyframe {
+                                recent_encoded.clear();
+                            }
+                            if recent_encoded.len() >= 16 {
+                                recent_encoded.pop_front();
+                            }
+                            recent_encoded.push_back((frame_id, ts_us));
                             let out = OutboundVideoFrame {
                                 meta,
                                 frame_id,
@@ -2223,10 +2267,13 @@ fn register_session<'a>(
                         reason,
                     } => {
                         if let Some(ref host_ctrl) = ctx.host_controls {
-                            if last_good_frame_id.is_none() {
-                                host_ctrl.force_idr.store(true, Ordering::Release);
-                            } else {
+                            if let Some(good_id) = last_good_frame_id {
+                                host_ctrl
+                                    .invalidate_after_frame_id
+                                    .store(good_id, Ordering::Release);
                                 host_ctrl.force_intra_refresh.store(5, Ordering::Release);
+                            } else {
+                                host_ctrl.force_idr.store(true, Ordering::Release);
                             }
                         }
                         emit_packet_log(
@@ -2236,8 +2283,17 @@ fn register_session<'a>(
                             format!("Keyframe requested: {reason}"),
                         );
                     }
-                    NetworkEvent::IntraRefreshRequested { frames, reason } => {
+                    NetworkEvent::IntraRefreshRequested {
+                        frames,
+                        last_intact_frame_id,
+                        reason,
+                    } => {
                         if let Some(ref host_ctrl) = ctx.host_controls {
+                            if let Some(good_id) = last_intact_frame_id {
+                                host_ctrl
+                                    .invalidate_after_frame_id
+                                    .store(good_id, Ordering::Release);
+                            }
                             host_ctrl
                                 .force_intra_refresh
                                 .store(frames.max(1), Ordering::Release);
@@ -2246,7 +2302,7 @@ fn register_session<'a>(
                             &ctx.app,
                             "VIDEO",
                             "IR",
-                            format!("Intra-refresh wave ({frames} frames): {reason}"),
+                            format!("Loss recovery ({frames} frames): {reason}"),
                         );
                     }
                     NetworkEvent::CongestionFeedback(_) | NetworkEvent::VideoFramePending(_) => {}
@@ -2753,6 +2809,7 @@ async fn start_host_session_internal(
         connected: Arc::new(AtomicBool::new(false)),
         force_idr: Arc::new(AtomicBool::new(true)),
         force_intra_refresh: Arc::new(AtomicU32::new(0)),
+        invalidate_after_frame_id: Arc::new(AtomicU32::new(u32::MAX)),
         target_bitrate_bps: Arc::new(AtomicU32::new(initial_bps)),
         send_backlog: handle.tx.video_backlog(),
         desired_max_w: Arc::new(AtomicU32::new(max_w)),

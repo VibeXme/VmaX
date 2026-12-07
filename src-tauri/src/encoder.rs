@@ -239,6 +239,7 @@ pub mod win {
         encode_config: &mut NV_ENC_CONFIG,
         codec: VideoCodec,
         plan: &crate::nvenc::NvencPlan,
+        ref_pic_invalidation: bool,
     ) {
         let rc = &mut encode_config.rcParams;
         rc.multiPass = if plan.rate_control.multi_pass_quarter_res {
@@ -262,12 +263,17 @@ pub mod win {
         encode_config.frameIntervalP = plan.frame_interval_p as i32;
         encode_config.gopLength = plan.gop_length;
 
+        let (dpb_slots, l0_refs) = if ref_pic_invalidation {
+            (4, NV_ENC_NUM_REF_FRAMES::REF_4)
+        } else {
+            (1, NV_ENC_NUM_REF_FRAMES::REF_1)
+        };
         let vui = plan.vui;
         match codec {
             VideoCodec::Hevc | VideoCodec::HevcMain10 | VideoCodec::Hevc444 => {
                 let hevc = unsafe { &mut encode_config.encodeCodecConfig.hevcConfig };
-                hevc.maxNumRefFramesInDPB = 1;
-                hevc.numRefL0 = NV_ENC_NUM_REF_FRAMES::REF_1;
+                hevc.maxNumRefFramesInDPB = dpb_slots;
+                hevc.numRefL0 = l0_refs;
                 hevc.numRefL1 = NV_ENC_NUM_REF_FRAMES::REF_1;
                 hevc.set_enableFillerDataInsertion(0);
                 hevc.set_repeatSPSPPS(u32::from(plan.repeat_sps_pps));
@@ -278,8 +284,8 @@ pub mod win {
             }
             VideoCodec::H264 => {
                 let h264 = unsafe { &mut encode_config.encodeCodecConfig.h264Config };
-                h264.maxNumRefFrames = 1;
-                h264.numRefL0 = NV_ENC_NUM_REF_FRAMES::REF_1;
+                h264.maxNumRefFrames = dpb_slots;
+                h264.numRefL0 = l0_refs;
                 h264.numRefL1 = NV_ENC_NUM_REF_FRAMES::REF_1;
                 h264.set_enableFillerDataInsertion(0);
                 h264.set_repeatSPSPPS(u32::from(plan.repeat_sps_pps));
@@ -287,8 +293,8 @@ pub mod win {
             }
             VideoCodec::Av1 => {
                 let av1 = unsafe { &mut encode_config.encodeCodecConfig.av1Config };
-                av1.maxNumRefFramesInDPB = 1;
-                av1.numFwdRefs = NV_ENC_NUM_REF_FRAMES::REF_1;
+                av1.maxNumRefFramesInDPB = dpb_slots;
+                av1.numFwdRefs = l0_refs;
                 av1.numBwdRefs = NV_ENC_NUM_REF_FRAMES::REF_1;
                 av1.set_enableBitstreamPadding(0);
                 av1.set_repeatSeqHdr(u32::from(plan.repeat_sps_pps));
@@ -344,6 +350,12 @@ pub mod win {
         /// leaving the decoder on a broken reference chain.
         fn request_intra_refresh(&mut self, _frames: u32) {
             self.force_keyframe();
+        }
+        /// Invalidate lost reference frames by their NVENC `inputTimeStamp` so
+        /// the next P-frame encodes against the client's last intact frame with
+        /// no IDR spike and no intra-refresh smear. Returns `true` when handled.
+        fn invalidate_ref_frames(&mut self, _timestamps_us: &[u64]) -> bool {
+            false
         }
         fn encode(
             &mut self,
@@ -446,6 +458,7 @@ pub mod win {
         force_idr_next: bool,
         force_ir_frames: u32,
         intra_refresh: crate::encoder_recovery::IntraRefreshConfig,
+        ref_pic_invalidation: bool,
         last_encode_ms: f32,
         last_color_submit_ms: f32,
         plan: crate::nvenc::NvencPlan,
@@ -723,6 +736,7 @@ pub mod win {
             }
             let tuning = NV_ENC_TUNING_INFO::ULTRA_LOW_LATENCY;
 
+            let mut ref_pic_invalidation = false;
             for (name, query) in [
                 ("subframe_readback", NV_ENC_CAPS::SUPPORT_SUBFRAME_READBACK),
                 ("10bit_encode", NV_ENC_CAPS::SUPPORT_10BIT_ENCODE),
@@ -735,6 +749,9 @@ pub mod win {
                 let status = unsafe {
                     (api.nvEncGetEncodeCaps)(encoder, codec_guid, &mut caps, &mut value)
                 };
+                if name == "ref_pic_invalidation" && status == NVENCSTATUS::SUCCESS && value != 0 {
+                    ref_pic_invalidation = true;
+                }
                 tracing::debug!(?codec, capability = name, value, ?status, "NVENC capability");
             }
 
@@ -897,7 +914,7 @@ pub mod win {
             plan.intra_refresh.count = intra_refresh.refresh_frames;
             let backup_config = encode_config;
             unsafe {
-                apply_nvenc_plan(&mut encode_config, codec, &plan);
+                apply_nvenc_plan(&mut encode_config, codec, &plan, ref_pic_invalidation);
             }
 
             init_params.encodeConfig = &mut encode_config;
@@ -907,13 +924,13 @@ pub mod win {
                 // retain the same color space, rate control and IP-only GOP.
                 encode_config = backup_config;
                 plan.rate_control.multi_pass_quarter_res = false;
-                unsafe { apply_nvenc_plan(&mut encode_config, codec, &plan) };
+                unsafe { apply_nvenc_plan(&mut encode_config, codec, &plan, ref_pic_invalidation) };
                 init_params.encodeConfig = &mut encode_config;
                 s = unsafe { (api.nvEncInitializeEncoder)(encoder, &mut init_params) };
             }
             if s != NVENCSTATUS::SUCCESS {
                 plan.rate_control.aq_strength = 0;
-                unsafe { apply_nvenc_plan(&mut encode_config, codec, &plan) };
+                unsafe { apply_nvenc_plan(&mut encode_config, codec, &plan, ref_pic_invalidation) };
                 init_params.encodeConfig = &mut encode_config;
                 s = unsafe { (api.nvEncInitializeEncoder)(encoder, &mut init_params) };
             }
@@ -991,6 +1008,7 @@ pub mod win {
                 force_idr_next: true,
                 force_ir_frames: 0,
                 intra_refresh,
+                ref_pic_invalidation,
                 last_encode_ms: 0.0,
                 last_color_submit_ms: 0.0,
                 settings: crate::nvenc::NvencSettings {
@@ -1049,7 +1067,7 @@ pub mod win {
             cfg_copy.rcParams.maxBitRate = bitrate_bps;
             cfg_copy.rcParams.vbvBufferSize = frame_bits;
             cfg_copy.rcParams.vbvInitialDelay = frame_bits;
-            unsafe { apply_nvenc_plan(&mut cfg_copy, self.codec, &self.plan) };
+            unsafe { apply_nvenc_plan(&mut cfg_copy, self.codec, &self.plan, self.ref_pic_invalidation) };
             let mut reinit = self.init_params;
             reinit.encodeConfig = &mut cfg_copy;
 
@@ -1091,6 +1109,20 @@ pub mod win {
             } else {
                 self.force_keyframe();
             }
+        }
+
+        fn invalidate_ref_frames(&mut self, timestamps_us: &[u64]) -> bool {
+            if !self.ref_pic_invalidation || timestamps_us.is_empty() {
+                return false;
+            }
+            for &ts in timestamps_us {
+                let status = unsafe { (self.api.nvEncInvalidateRefFrames)(self.encoder, ts) };
+                if status != NVENCSTATUS::SUCCESS {
+                    tracing::debug!(?status, ts, "nvEncInvalidateRefFrames failed; falling back");
+                    return false;
+                }
+            }
+            true
         }
 
         fn encode(

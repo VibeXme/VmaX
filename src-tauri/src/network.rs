@@ -494,6 +494,7 @@ pub enum NetworkEvent {
     /// normal loss-recovery path and deliberately avoids an IDR spike.
     IntraRefreshRequested {
         frames: u32,
+        last_intact_frame_id: Option<u32>,
         reason: String,
     },
     BitrateUpdated(BitrateDecision),
@@ -2940,6 +2941,7 @@ async fn run_quic_multiplex_loop(
                         crate::encoder_recovery::RecoveryAction::IntraRefresh { frames } => {
                             let _ = event_tx.send(NetworkEvent::IntraRefreshRequested {
                                 frames,
+                                last_intact_frame_id: Some(packet.last_intact_frame_id),
                                 reason: format!(
                                     "feedback gap {} frame(s)",
                                     packet.highest_frame_id.saturating_sub(packet.last_intact_frame_id)
