@@ -1,7 +1,7 @@
 use windows::Win32::Graphics::{
     Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, Fxc::D3DCompile, ID3DBlob, ID3DInclude},
     Direct3D11::*,
-    Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+    Dxgi::Common::DXGI_SAMPLE_DESC,
 };
 use windows_core::{PCSTR, s};
 
@@ -51,13 +51,15 @@ impl Pass {
         let mut target = None;
         let mut params = None;
         unsafe {
+            let mut bb_desc = D3D11_TEXTURE2D_DESC::default();
+            backbuffer.GetDesc(&mut bb_desc);
             device.CreateTexture2D(
                 &D3D11_TEXTURE2D_DESC {
                     Width: width,
                     Height: height,
                     MipLevels: 1,
                     ArraySize: 1,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Format: bb_desc.Format,
                     SampleDesc: DXGI_SAMPLE_DESC {
                         Count: 1,
                         Quality: 0,

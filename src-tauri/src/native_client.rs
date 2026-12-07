@@ -6,6 +6,7 @@ use crate::{
     protocol::{ReassembledFrame, VideoCodec},
 };
 use std::{
+    collections::VecDeque,
     mem::ManuallyDrop,
     sync::{Arc, Condvar, Mutex, OnceLock},
     thread,
@@ -52,7 +53,7 @@ pub struct Playback {
 
 #[derive(Default)]
 struct Pending {
-    frame: Option<ReassembledFrame>,
+    frames: VecDeque<(ReassembledFrame, Instant)>,
     stopped: bool,
     visible: bool,
     sharpness: u8,
@@ -145,13 +146,27 @@ impl Viewer {
     }
 
     pub fn offer(&self, frame: &ReassembledFrame) -> bool {
-        let mut input = self.pending.0.lock().unwrap();
+        let Ok(mut input) = self.pending.0.lock() else {
+            return false;
+        };
         if input.playback.failed || input.stopped {
             return false;
         }
-        if input.frame.replace(frame.clone()).is_some() {
-            input.playback.dropped += 1;
+        let now = Instant::now();
+        if frame.is_keyframe {
+            let cleared = input.frames.len() as u64;
+            if cleared > 0 {
+                input.frames.clear();
+                input.playback.dropped += cleared;
+            }
+        } else if input.frames.len() >= 4 {
+            // Queue is backed up; drop the oldest frame and let the decoder
+            // recover on the next keyframe rather than building latency.
+            if input.frames.pop_front().is_some() {
+                input.playback.dropped += 1;
+            }
         }
+        input.frames.push_back((frame.clone(), now));
         self.pending.1.notify_one();
         true
     }
@@ -169,7 +184,7 @@ impl Drop for Viewer {
     fn drop(&mut self) {
         let mut pending = self.pending.0.lock().unwrap();
         pending.stopped = true;
-        pending.frame = None;
+        pending.frames.clear();
         self.pending.1.notify_one();
         let _ = unsafe {
             PostMessageW(
@@ -269,19 +284,69 @@ fn play(hwnd: HWND, input: &(Mutex<Pending>, Condvar)) -> Result<(), String> {
     let mut previous = None;
     let mut decode_stalled = None;
     let mut presentation_stalled = None;
+    let mut jitter_window = [0u32; 64];
+    let mut jitter_idx = 0usize;
+    let mut jitter_filled = 0usize;
+    let mut prev_arrival: Option<Instant> = None;
+    let mut prev_ts_us: Option<u64> = None;
     loop {
-        let (frame, sharpness) = {
-            let mut pending = input
+        let ((frame, arrival), sharpness) = {
+            let mut guard = input
                 .1
-                .wait_while(input.0.lock().unwrap(), |pending| {
-                    !pending.stopped && pending.frame.is_none()
+                .wait_while(input.0.lock().map_err(|_| "Viewer lock poisoned".to_string())?, |pending| {
+                    !pending.stopped && pending.frames.is_empty()
                 })
-                .unwrap();
-            if pending.stopped {
+                .map_err(|_| "Viewer lock poisoned".to_string())?;
+            if guard.stopped {
                 return Ok(());
             }
-            (pending.frame.take().unwrap(), pending.sharpness)
+            // Adaptive micro-jitter hold (0 ms on clean LAN, up to 10 ms on jittery Wi-Fi/WAN).
+            // If more than 1 frame is already queued, decode immediately to drain backlog.
+            if guard.frames.len() == 1 && jitter_filled >= 8 {
+                let mut sorted = [0u32; 64];
+                sorted[..jitter_filled].copy_from_slice(&jitter_window[..jitter_filled]);
+                sorted[..jitter_filled].sort_unstable();
+                let p95 = sorted[((jitter_filled * 95).div_ceil(100)).saturating_sub(1)];
+                let hold_us = if p95 <= 1_500 {
+                    0
+                } else {
+                    ((p95 as f32) * 0.8) as u64
+                }
+                .min(10_000);
+                if hold_us > 0 {
+                    let queued_at = guard.frames.front().map(|(_, t)| *t).unwrap_or_else(Instant::now);
+                    let target = queued_at + Duration::from_micros(hold_us);
+                    let now = Instant::now();
+                    if target > now {
+                        let (next_guard, _) = input
+                            .1
+                            .wait_timeout_while(guard, target - now, |pending| {
+                                !pending.stopped && pending.frames.len() <= 1
+                            })
+                            .map_err(|_| "Viewer lock poisoned".to_string())?;
+                        guard = next_guard;
+                        if guard.stopped {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            let item = guard
+                .frames
+                .pop_front()
+                .ok_or_else(|| "Viewer frame queue unexpectedly empty".to_string())?;
+            (item, guard.sharpness)
         };
+        if let (Some(pa), Some(pts)) = (prev_arrival, prev_ts_us) {
+            let recv_delta = arrival.saturating_duration_since(pa).as_micros() as i64;
+            let send_delta = frame.timestamp_us.saturating_sub(pts) as i64;
+            let delta = (recv_delta - send_delta).unsigned_abs().min(u64::from(u32::MAX)) as u32;
+            jitter_window[jitter_idx] = delta;
+            jitter_idx = (jitter_idx + 1) % jitter_window.len();
+            jitter_filled = (jitter_filled + 1).min(jitter_window.len());
+        }
+        prev_arrival = Some(arrival);
+        prev_ts_us = Some(frame.timestamp_us);
         let format = Format {
             codec: VideoCodec::from_u8(frame.codec).ok_or("Unknown video codec")?,
             width: u32::from(frame.meta.width),
@@ -369,12 +434,8 @@ impl Decoder {
             VideoCodec::H264 => (MFVideoFormat_H264, MFVideoFormat_NV12),
             VideoCodec::Hevc => (MFVideoFormat_HEVC, MFVideoFormat_NV12),
             VideoCodec::HevcMain10 => (MFVideoFormat_HEVC, MFVideoFormat_P010),
-            _ => {
-                return Err(windows_core::Error::new(
-                    MF_E_INVALIDMEDIATYPE,
-                    "No native decoder for this codec",
-                ));
-            }
+            VideoCodec::Hevc444 => (MFVideoFormat_HEVC, MFVideoFormat_AYUV),
+            VideoCodec::Av1 => (MFVideoFormat_AV1, MFVideoFormat_NV12),
         };
         unsafe {
             let mut manager = None;
@@ -631,7 +692,7 @@ impl Renderer {
         sharpness: u8,
     ) -> Result<bool, String> {
         unsafe {
-            if WaitForSingleObject(self.ready, 0) != WAIT_OBJECT_0 {
+            if WaitForSingleObject(self.ready, 4) != WAIT_OBJECT_0 {
                 return Ok(false);
             }
             let buffer = sample
@@ -658,15 +719,33 @@ impl Renderer {
                 self.converter = None;
                 self.cas_pass = None;
                 self.context.ClearState();
-                self.swap_chain
-                    .ResizeBuffers(
-                        2,
-                        format.width,
-                        format.height,
-                        DXGI_FORMAT_B8G8R8A8_UNORM,
-                        self.flags,
-                    )
-                    .map_err(|e| e.to_string())?;
+                let preferred_format = if format.codec == VideoCodec::HevcMain10 {
+                    DXGI_FORMAT_R10G10B10A2_UNORM
+                } else {
+                    DXGI_FORMAT_B8G8R8A8_UNORM
+                };
+                if let Err(err) = self.swap_chain.ResizeBuffers(
+                    2,
+                    format.width,
+                    format.height,
+                    preferred_format,
+                    self.flags,
+                ) {
+                    if preferred_format != DXGI_FORMAT_B8G8R8A8_UNORM {
+                        tracing::debug!(%err, "10-bit swapchain unsupported, falling back to BGRA8");
+                        self.swap_chain
+                            .ResizeBuffers(
+                                2,
+                                format.width,
+                                format.height,
+                                DXGI_FORMAT_B8G8R8A8_UNORM,
+                                self.flags,
+                            )
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        return Err(err.to_string());
+                    }
+                }
                 let target = self.swap_chain.GetBuffer(0).map_err(|e| e.to_string())?;
                 self.cas_pass = self.cas_shaders.as_ref().and_then(|_| {
                     cas::Pass::new(&self.device, &target, format.width, format.height)

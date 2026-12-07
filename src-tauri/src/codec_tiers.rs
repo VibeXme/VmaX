@@ -47,7 +47,8 @@ impl CodecTier {
     pub fn codec(self) -> VideoCodec {
         match self {
             Self::Avc => VideoCodec::H264,
-            Self::Hevc | Self::Av1 => VideoCodec::Hevc,
+            Self::Hevc => VideoCodec::Hevc,
+            Self::Av1 => VideoCodec::Av1,
             Self::HevcMain10 => VideoCodec::HevcMain10,
         }
     }
