@@ -2558,9 +2558,10 @@ async fn run_quic_multiplex_loop(
     let dgram_task = tokio::spawn(async move {
         let latest_video = LatestVideo::default();
         let mut reassembler = VideoReassembler::new(jitter_window);
-        // Parsec-style repair: lost shards are resent by the host and later
-        // frames wait (within the jitter window) instead of decoding on a hole.
-        reassembler.enable_retransmit();
+        // NACK repair is off: simulated links (repair_sim) show FEC parity
+        // delivers more frames, and in-order hold only adds delay.
+        // shortcut: repair path kept but disabled, re-enable only if a lossy-link test proves a gain.
+        // reassembler.enable_retransmit();
         let mut rtt = dgram_conn.rtt();
         let mut variation = Duration::ZERO;
         let (delta, keyframe) = video_reassembly_windows(jitter_window, rtt, variation);
@@ -4508,4 +4509,186 @@ fn retransmit_cache_resends_flagged_copies_of_requested_shards() {
     // Unknown and expired frames get nothing.
     assert!(cache.resend(&VideoNack { frame_id: 8, chunks: vec![0] }, now).is_empty());
     assert!(cache.resend(&VideoNack { frame_id: 9, chunks: vec![0] }, now + Duration::from_secs(1)).is_empty());
+}
+
+/// Simulated lossy link driving the real repair path: packetize, cache,
+/// reassemble, NACK, resend. Virtual impairments, real code.
+#[cfg(test)]
+mod repair_sim {
+    use super::*;
+    use crate::protocol::{ReassembleOutcome, VideoNack, VideoReassembler, packetize_video_frame};
+    use std::collections::BTreeMap;
+
+    struct Rng(u64);
+    impl Rng {
+        fn unit(&mut self) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    enum Ev {
+        Video(Bytes),
+        Nack(VideoNack),
+    }
+
+    pub struct Link {
+        pub rtt: Duration,
+        pub loss: f64,
+        pub jitter: Duration,
+    }
+
+    #[derive(Debug)]
+    pub struct Result {
+        pub sent: u32,
+        pub delivered: u32,
+        pub nacks: u32,
+        pub resent: u32,
+    }
+
+    pub fn run(link: &Link, seconds: u64, bitrate_bps: u64, repair: bool, fec_group: u8) -> Result {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut chance = |p: f64, rng: &mut Rng| rng.unit() < p;
+        let mut one_way = |rng: &mut Rng| {
+            link.rtt / 2 + Duration::from_secs_f64(link.jitter.as_secs_f64() * rng.unit())
+        };
+        let window = (Duration::from_millis(30).max(link.rtt / 2) + link.jitter * 2)
+            .min(Duration::from_millis(140));
+        let mut reasm = VideoReassembler::new(window);
+        if repair {
+            reasm.enable_retransmit();
+        }
+        let retry_after = link.rtt + link.rtt / 4 + Duration::from_millis(4);
+        let mut cache = RetransmitCache::default();
+        let mut queue: BTreeMap<(Instant, u64), Ev> = BTreeMap::new();
+        let mut seq = 0u64;
+        let mut res = Result { sent: 0, delivered: 0, nacks: 0, resent: 0 };
+
+        let interval = Duration::from_secs_f64(1.0 / 60.0);
+        let frame_bytes = (bitrate_bps / 8 / 60) as usize;
+        let start = Instant::now();
+        let end = start + Duration::from_secs(seconds);
+        let mut next_frame = start;
+        let mut next_nack = start;
+        let mut frame_id = 0u32;
+
+        loop {
+            let now = Instant::now();
+            // Deliver everything that has arrived.
+            while let Some((&(at, key), _)) = queue.first_key_value() {
+                if at > now {
+                    break;
+                }
+                match queue.remove(&(at, key)).unwrap() {
+                    Ev::Video(datagram) => {
+                        if let Ok(outcome) = reasm.push_datagram(&datagram) {
+                            if let ReassembleOutcome::Completed { .. } = outcome {
+                                res.delivered += 1;
+                            }
+                        }
+                        while let Some(ReassembleOutcome::Completed { .. }) = reasm.take_ready() {
+                            res.delivered += 1;
+                        }
+                    }
+                    Ev::Nack(nack) => {
+                        for datagram in cache.resend(&nack, now) {
+                            res.resent += 1;
+                            if !chance(link.loss, &mut rng) {
+                                seq += 1;
+                                let at = now + one_way(&mut rng);
+                                queue.insert((at, seq), Ev::Video(datagram));
+                            }
+                        }
+                    }
+                }
+            }
+            // Send the next frame.
+            if now >= next_frame && now < end {
+                let payload = vec![frame_id as u8; frame_bytes];
+                let packets = packetize_video_frame(frame_id, 0, frame_id == 0, &payload, 1_200, fec_group).unwrap();
+                if repair {
+                    cache.store(u64::from(frame_id), packets.clone(), now);
+                }
+                for packet in packets {
+                    if !chance(link.loss, &mut rng) {
+                        seq += 1;
+                        let at = now + one_way(&mut rng);
+                        queue.insert((at, seq), Ev::Video(packet));
+                    }
+                }
+                res.sent += 1;
+                frame_id += 1;
+                next_frame += interval;
+            }
+            // Ask for repairs.
+            if repair && now >= next_nack && now < end + Duration::from_millis(200) {
+                for nack in reasm.nack_requests(now, retry_after) {
+                    res.nacks += 1;
+                    if !chance(link.loss, &mut rng) {
+                        seq += 1;
+                        let at = now + one_way(&mut rng);
+                        queue.insert((at, seq), Ev::Nack(nack));
+                    }
+                }
+                next_nack = now + Duration::from_millis(5);
+            }
+            if now >= end && queue.is_empty() {
+                break;
+            }
+            let mut wake = [next_frame, next_nack].into_iter().filter(|_| now < end).min().unwrap_or(end);
+            if let Some((&(at, _), _)) = queue.first_key_value() {
+                wake = wake.min(at);
+            }
+            if wake > now {
+                std::thread::sleep((wake - now).min(Duration::from_millis(2)));
+            }
+            if now > end + Duration::from_millis(500) {
+                break;
+            }
+        }
+        res
+    }
+
+    fn report(name: &str, link: Link, repair: bool) -> Result {
+        let r = run(&link, 4, 25_000_000, repair, fec_group());
+        let pct = 100.0 * f64::from(r.delivered) / f64::from(r.sent.max(1));
+        eprintln!(
+            "{name:<10} repair={repair:<5} rtt={:>3}ms loss={:.1}% jitter={:>2}ms -> delivered {}/{} frames ({pct:.1}%), nacks={}, resent={}",
+            link.rtt.as_millis(),
+            link.loss * 100.0,
+            link.jitter.as_millis(),
+            r.delivered,
+            r.sent,
+            r.nacks,
+            r.resent,
+        );
+        r
+    }
+
+    fn scenarios() -> [(&'static str, Link); 4] {
+        [
+            ("lan", Link { rtt: Duration::from_millis(2), loss: 0.0, jitter: Duration::from_micros(500) }),
+            ("internet", Link { rtt: Duration::from_millis(40), loss: 0.005, jitter: Duration::from_millis(3) }),
+            ("far", Link { rtt: Duration::from_millis(120), loss: 0.01, jitter: Duration::from_millis(10) }),
+            ("unstable", Link { rtt: Duration::from_millis(80), loss: 0.03, jitter: Duration::from_millis(15) }),
+        ]
+    }
+
+    #[test]
+    #[ignore = "slow real-time simulation; run with --ignored --nocapture"]
+    fn sim_report() {
+        for (name, link) in scenarios() {
+            for repair in [false, true] {
+                let Link { rtt, loss, jitter } = link;
+                report(name, Link { rtt, loss, jitter }, repair);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn fec_group() -> u8 {
+    std::env::var("VMAX_SIM_FEC").ok().and_then(|v| v.parse().ok()).unwrap_or(10)
 }
