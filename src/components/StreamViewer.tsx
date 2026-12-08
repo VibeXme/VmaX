@@ -2027,6 +2027,9 @@ export function StreamViewer({
                 </dd>
                 <dt className="text-zinc-500">Transport</dt>
                 <dd className="text-zinc-200">{pathLabel}</dd>
+                {pathLabel === "Relay" && <dd className="col-span-2 text-amber-300">
+                  TCP relay: lost packets stall video. For steady 60 FPS, the host can add a UDP relay (TURN) in Settings → Network &amp; Audio, or enable UPnP on its router.
+                </dd>}
                 <dt className="text-zinc-500">Host packet loss</dt>
                 <dd className="tabular-nums text-zinc-200">
                   {packetLossPct !== undefined ? `${packetLossPct.toFixed(1)}%` : "—"}

@@ -12,7 +12,7 @@ use crate::signaling::{
     discover_lan_signaling, generate_room_code, is_fingerprint, is_lan_signaling_url,
     parse_invite_input, signal_as_client, signal_as_host, validate_signaling_url,
 };
-use crate::stun::{IceCandidates, StunError, canonical_addr, gather_candidates, socket_target};
+use crate::stun::{IceCandidates, StunError, canonical_addr, socket_target};
 use crate::transport::QUIC_DATAGRAM_BUFFER_BYTES;
 use bytes::{BufMut, Bytes, BytesMut};
 use quinn::{ClientConfig, Connection, Endpoint, EndpointConfig, ServerConfig, TokioRuntime};
@@ -297,6 +297,9 @@ pub struct NetworkConfig {
     pub invited_client: Option<String>,
     #[serde(skip)]
     pub host_room_code: Option<String>,
+    /// User TURN relay as (turn:host:port, username, password); keeps relayed sessions on UDP.
+    #[serde(skip)]
+    pub custom_turn: Option<(String, String, String)>,
 }
 
 impl Default for NetworkConfig {
@@ -332,6 +335,7 @@ impl Default for NetworkConfig {
             saved_clients: None,
             invited_client: None,
             host_room_code: None,
+            custom_turn: None,
         }
     }
 }
@@ -1407,19 +1411,20 @@ async fn run_p2p_session(
     let mut turn_task = (role == SessionRole::Host
         && public_signaling
         && config.protocol == TransportProtocol::Quic)
-        .then(|| tokio::spawn(crate::turn_relay::TurnRelay::configured()));
+        .then(|| tokio::spawn(crate::turn_relay::TurnRelay::configured(config.custom_turn.clone())));
     let candidates: IceCandidates = if relay_only {
         IceCandidates {
             local_addr: udp_socket.local_addr()?,
             lan_addrs: Vec::new(),
             public_reflexive: None,
             public_reflexive_v6: None,
+            upnp_mapped: None,
         }
     } else {
         let enable_stun = config.enable_stun && public_signaling;
         tokio::select! {
             _ = shutdown_rx.wait_for(|stopped| *stopped) => return Err(NetworkError::Cancelled),
-            candidates = gather_candidates(&udp_socket, &config.stun_servers, enable_stun) => candidates,
+            candidates = crate::wan_transport::gather_candidates_with_upnp(&udp_socket, &config.stun_servers, enable_stun) => candidates,
         }
     };
     let ordered_candidates = if relay_only {

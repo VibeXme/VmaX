@@ -343,6 +343,9 @@ function loadSavedConfig(): VmaXConfig {
         congestionSensitivity: (n.congestionSensitivity === "low_latency" || n.congestionSensitivity === "quality" || n.congestionSensitivity === "balanced")
           ? n.congestionSensitivity
           : DEFAULT_VMAX_CONFIG.network.congestionSensitivity,
+        turnServer: typeof n.turnServer === "string" ? n.turnServer : "",
+        turnUsername: typeof n.turnUsername === "string" ? n.turnUsername : "",
+        turnPassword: typeof n.turnPassword === "string" ? n.turnPassword : "",
       },
       customization: {
         statsOverlay: asBoolean(c.statsOverlay, DEFAULT_VMAX_CONFIG.customization.statsOverlay),

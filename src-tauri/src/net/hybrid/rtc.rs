@@ -26,7 +26,7 @@ use crate::{
         AudioCodec, AudioPacket, AudioPacketHeader, ChannelId, ControlMessage, InputPacket,
         ReassembledFrame, VideoCodec,
     },
-    stun::{canonical_addr, gather_candidates, socket_target},
+    stun::{canonical_addr, socket_target},
     telemetry::{FrameTelemetry, TELEMETRY_LEN},
     turn_relay::TurnRelay,
     wan_transport::{DSCP_AF41, DSCP_EF, mark_traffic_class},
@@ -87,7 +87,7 @@ impl RtcLink {
             .map(|grant| vec![format!("{}:{}", grant.domain, grant.udp_port)]);
         let stun = regional_stun.as_deref().unwrap_or(&config.stun_servers);
         let (candidates, turn) = tokio::join!(
-            gather_candidates(&udp, stun, config.enable_stun && !relay_only),
+            crate::wan_transport::gather_candidates_with_upnp(&udp, stun, config.enable_stun && !relay_only),
             async {
                 if let Some(grant) = grant
                     && grant.expires_at
@@ -106,7 +106,7 @@ impl RtcLink {
                 {
                     return Some(turn);
                 }
-                TurnRelay::configured().await
+                TurnRelay::configured(config.custom_turn.clone()).await
             },
         );
         let own_turn = turn.as_ref().and_then(TurnRelay::local_addr);
@@ -176,7 +176,7 @@ impl RtcLink {
                     link.drain().await?;
                 }
             }
-            for addr in [candidates.public_reflexive, candidates.public_reflexive_v6]
+            for addr in [candidates.public_reflexive, candidates.upnp_mapped, candidates.public_reflexive_v6]
                 .into_iter()
                 .flatten()
             {

@@ -175,7 +175,20 @@ impl TurnRelay {
         .and_then(Result::ok)
     }
 
-    pub(crate) async fn configured() -> Option<Self> {
+    pub(crate) async fn configured(custom: Option<(String, String, String)>) -> Option<Self> {
+        if let Some((url, username, password)) = custom {
+            let url = url.trim();
+            let url = if url.starts_with("turn:") { url.to_owned() } else { format!("turn:{url}") };
+            match udp_turn_endpoint(&url) {
+                Some(server) => {
+                    if let Some(relay) = Self::first_available(vec![TurnCredentials { server, username, password }]).await {
+                        return Some(relay);
+                    }
+                    tracing::warn!("Custom TURN server did not accept an allocation; trying the built-in fallback");
+                }
+                None => tracing::warn!(%url, "Custom TURN server must look like turn:host:3478"),
+            }
+        }
         if let (Ok(key_id), Ok(token)) = (
             std::env::var("VMAX_CLOUDFLARE_TURN_KEY_ID"),
             std::env::var("VMAX_CLOUDFLARE_TURN_API_TOKEN"),

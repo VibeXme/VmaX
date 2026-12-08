@@ -908,3 +908,38 @@ mod tests {
         assert!(WAN_DATAGRAM_BUDGET + 60 <= usize::from(WAN_MAX_MTU));
     }
 }
+
+/// STUN candidates plus, for internet sessions, a UPnP router mapping, gathered concurrently.
+pub(crate) async fn gather_candidates_with_upnp(
+    socket: &tokio::net::UdpSocket,
+    stun_servers: &[String],
+    enable_stun: bool,
+) -> crate::stun::IceCandidates {
+    let port = socket.local_addr().map(|addr| addr.port()).unwrap_or(0);
+    let lan_ip = match crate::stun::discover_primary_lan_ip() {
+        Some(std::net::IpAddr::V4(ip)) if enable_stun && port != 0 => Some(ip),
+        _ => None,
+    };
+    let (mut candidates, mapped) = tokio::join!(
+        crate::stun::gather_candidates(socket, stun_servers, enable_stun),
+        map_upnp_port(lan_ip, port),
+    );
+    candidates.upnp_mapped = mapped
+        .zip(candidates.public_reflexive)
+        .map(|(mapped, public)| SocketAddr::new(public.ip(), mapped));
+    candidates
+}
+
+/// Ask the router (UPnP IGD) to forward this UDP port. Bounded so it never delays connecting.
+// shortcut: the 1 h lease is never renewed or removed; an active flow keeps working, add renew/unmap if long idle sessions need it.
+async fn map_upnp_port(lan_ip: Option<Ipv4Addr>, port: u16) -> Option<u16> {
+    let lan_ip = lan_ip?;
+    let task = tokio::task::spawn_blocking(move || {
+        UpnpMapper::discover()?.map_udp(lan_ip, port, port)
+    });
+    tokio::time::timeout(Duration::from_millis(1500), task)
+        .await
+        .ok()?
+        .ok()
+        .flatten()
+}

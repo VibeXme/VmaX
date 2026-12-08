@@ -127,6 +127,12 @@ pub struct StartSessionParams {
     pub signaling_url: String,
     pub enable_stun: bool,
     #[serde(default)]
+    pub turn_server: String,
+    #[serde(default)]
+    pub turn_username: String,
+    #[serde(default)]
+    pub turn_password: String,
+    #[serde(default)]
     pub relay_only: bool,
     pub max_bitrate_mbps: u32,
     #[serde(default = "default_upload_mbps")]
@@ -590,6 +596,9 @@ fn build_network_config(effective_signaling: String, params: &StartSessionParams
             .then(|| crate::bitrate::upload_share(params.host_upload_mbps.max(1), 1)),
         fec_group_size: map_fec_group_size(params.fec_redundancy_pct),
         congestion_sensitivity: params.congestion_sensitivity,
+        custom_turn: (!params.turn_server.trim().is_empty()).then(|| {
+            (params.turn_server.clone(), params.turn_username.clone(), params.turn_password.clone())
+        }),
         ..Default::default()
     }
 }

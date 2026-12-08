@@ -225,6 +225,10 @@ export interface NetworkSettings {
   hardwareCursor: boolean;
   packetWindowMs: number;
   congestionSensitivity: CongestionSensitivity;
+  /** Optional TURN relay (turn:host:3478) so relayed sessions stay on UDP. */
+  turnServer?: string;
+  turnUsername?: string;
+  turnPassword?: string;
 }
 
 export interface CustomizationSettings {

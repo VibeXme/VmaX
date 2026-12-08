@@ -280,7 +280,13 @@ export function applyPresetToConfig(config: VmaXConfig, preset: SettingsPreset):
       renderer: config.video.renderer,
       bitrateMbps: clamp(preset.video.bitrateMbps, 1, 200, config.video.bitrateMbps),
     },
-    network: { ...preset.network },
+    network: {
+      ...preset.network,
+      // The relay server is this machine's setup, not part of a preset.
+      turnServer: config.network.turnServer,
+      turnUsername: config.network.turnUsername,
+      turnPassword: config.network.turnPassword,
+    },
     audio: {
       ...preset.audio,
       outputDeviceId: config.audio.outputDeviceId,

@@ -51,6 +51,8 @@ pub struct IceCandidates {
     pub lan_addrs: Vec<SocketAddr>,
     pub public_reflexive: Option<SocketAddr>,
     pub public_reflexive_v6: Option<SocketAddr>,
+    /// Public address of a UPnP port mapping on the router: reachable from any peer NAT.
+    pub upnp_mapped: Option<SocketAddr>,
 }
 
 pub(crate) fn canonical_addr(addr: SocketAddr) -> SocketAddr {
@@ -97,6 +99,11 @@ impl IceCandidates {
             }
         }
         if let Some(pub_addr) = self.public_reflexive
+            && !out.contains(&pub_addr)
+        {
+            out.push(pub_addr);
+        }
+        if let Some(pub_addr) = self.upnp_mapped
             && !out.contains(&pub_addr)
         {
             out.push(pub_addr);
@@ -336,8 +343,10 @@ pub async fn gather_candidates(
         lan_addrs,
         public_reflexive,
         public_reflexive_v6,
+        upnp_mapped: None,
     }
 }
+
 
 pub fn discover_primary_lan_ip() -> Option<IpAddr> {
     discover_routed_ip("8.8.8.8:80")
@@ -359,6 +368,19 @@ fn discover_routed_ip(target: &str) -> Option<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upnp_mapping_is_offered_after_the_stun_address() {
+        let candidates = IceCandidates {
+            local_addr: "0.0.0.0:5000".parse().unwrap(),
+            lan_addrs: vec!["192.168.1.5:5000".parse().unwrap()],
+            public_reflexive: Some("203.0.113.7:61000".parse().unwrap()),
+            public_reflexive_v6: None,
+            upnp_mapped: Some("203.0.113.7:5000".parse().unwrap()),
+        };
+        let targets = candidates.ordered_targets();
+        assert_eq!(targets[1..], ["203.0.113.7:61000".parse().unwrap(), "203.0.113.7:5000".parse().unwrap()]);
+    }
 
     fn binding_response(tx_id: [u8; 12], ip: [u8; 4], port: u16) -> Vec<u8> {
         let xport = port ^ ((STUN_MAGIC_COOKIE >> 16) as u16);

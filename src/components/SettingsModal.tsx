@@ -848,6 +848,23 @@ export function SettingsModal({
                     />
                   </SettingRow>
 
+                  <section className="vmax-preset-panel" aria-label="TURN relay">
+                    <p className="text-sm font-semibold text-white">UDP relay server (TURN)</p>
+                    <p className="text-xs text-zinc-500">
+                      Used by the host when a direct connection is blocked (strict NAT, mobile data, work networks).
+                      Without one, those sessions fall back to a TCP relay where lost packets stall video.
+                      A free Cloudflare or Metered TURN account works.
+                    </p>
+                    <div className="mt-3 grid gap-2 sm:grid-cols-3">
+                      <input className="min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-sm text-white" aria-label="TURN server" placeholder="turn:host:3478" autoCapitalize="none" spellCheck={false}
+                        value={config.network.turnServer ?? ""} onChange={(event) => onUpdateNetwork({ turnServer: event.target.value })} />
+                      <input className="min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-sm text-white" aria-label="TURN username" placeholder="Username" autoCapitalize="none" spellCheck={false}
+                        value={config.network.turnUsername ?? ""} onChange={(event) => onUpdateNetwork({ turnUsername: event.target.value })} />
+                      <input className="min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-sm text-white" aria-label="TURN password" placeholder="Password" type="password" autoComplete="off"
+                        value={config.network.turnPassword ?? ""} onChange={(event) => onUpdateNetwork({ turnPassword: event.target.value })} />
+                    </div>
+                  </section>
+
                   <SettingRow
                     title="Audio Bitrate"
                     hint="Opus stereo frame bandwidth"

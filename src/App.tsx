@@ -1,4 +1,3 @@
-import { CloudAccounts } from "./components/CloudAccounts";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -18,7 +17,6 @@ import {
   Square,
   Wifi,
   Users,
-  UserRound,
 } from "lucide-react";
 import "./App.css";
 import { HostingDashboard, type GuestPermissions } from "./components/HostingDashboard";
@@ -136,8 +134,8 @@ export function App() {
   const windowModeRequest = useRef(Promise.resolve());
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [mode, setMode] = useState<"host" | "join">(defaultMode);
-  const [accountPanel, setAccountPanel] = useState<HTMLDivElement | null>(null);
-  const [page, setPage] = useState<"home" | "friends" | "sessions" | "computers" | "accounts">("home");
+  const [page, setPage] = useState<"home" | "friends" | "sessions">("home");
+  const [queuedLink, setQueuedLink] = useState<string | null>(null);
   const [settingsTab, setSettingsTab] = useState<"video" | "controller" | "connections">("video");
   const [favorites, setFavorites] = useState<string[]>(() => {
     try {
@@ -466,6 +464,9 @@ export function App() {
     return {
       signaling_url: endpoint.trim() || DEFAULT_SIGNALING_URL,
       enable_stun: enableStun,
+      turn_server: config.network.turnServer ?? "",
+      turn_username: config.network.turnUsername ?? "",
+      turn_password: config.network.turnPassword ?? "",
       max_bitrate_mbps: config.video.bitrateMbps,
       host_upload_mbps: config.video.hostUploadMbps,
       strict_quality: config.video.strictQuality,
@@ -556,6 +557,10 @@ export function App() {
       setUiError("Paste a VmaX invite URI or room code to join.");
       return;
     }
+    if (!device && trimmed.startsWith("vmax://join/cloud/")) {
+      setUiError("This is an old account link. Ask the host for their VmaX invite link or QR code.");
+      return;
+    }
     if (!hasTauriRuntime()) {
       setUiError("Joining a stream requires the Tauri desktop runtime.");
       return;
@@ -577,9 +582,7 @@ export function App() {
     const revision = telemetryRevision.current;
     try {
       const paramsEndpoint = override?.endpoint ?? device?.endpoint ?? signalingUrl;
-      const route = trimmed.startsWith("vmax://join/cloud/")
-        ? await invoke<string>("cloud_connect", { target: "", invite: trimmed })
-        : trimmed;
+      const route = trimmed;
       pendingJoin.current = device ? { fingerprint: device.fingerprint } : { code: trimmed, endpoint: paramsEndpoint };
       const snap = await invoke<NetworkTelemetry>("join_session", {
         inviteInput: device ? "" : route,
@@ -608,6 +611,27 @@ export function App() {
       setBusy(false);
     }
   }
+
+  useEffect(() => {
+    if (!hasTauriRuntime()) return;
+    let current = true;
+    const load = () => void invoke<string | null>("take_deep_link")
+      .then((link) => { if (current && link) setQueuedLink(link); }).catch(() => {});
+    const unlisten = listen("vmax://deep-link-ready", load);
+    load();
+    return () => { current = false; void unlisten.then((stop) => stop()).catch(() => {}); };
+  }, []);
+
+  useEffect(() => {
+    if (!queuedLink || busy || isSessionActive) return;
+    const link = queuedLink;
+    setQueuedLink(null);
+    setPage("home");
+    setMode("join");
+    setJoinTab("invite");
+    setInviteInput(link);
+    void handleJoin(undefined, false, { code: link });
+  }, [queuedLink, busy, isSessionActive]);
 
   function rejoinLastStream() {
     if (!lastJoin || busy || isSessionActive) return;
@@ -812,12 +836,6 @@ export function App() {
           </div>
         ))}
       </div>
-      <CloudAccounts section={view !== "streaming" && (page === "friends" || page === "computers" || page === "accounts") ? page : null}
-        container={accountPanel} canHost={canHost} active={busy || isSessionActive}
-        hostParams={() => buildStartSessionParams(signalingUrl)}
-        join={(code) => handleJoin(undefined, false, { code })}
-        onAccountNeeded={() => { setPage("accounts"); setView("lobby"); }}
-        onOpenComputers={() => setPage("computers")} onOpenFriends={() => setPage("friends")} />
       {canHost && friendRequests.length > 0 && (
         <aside aria-label="Friend requests" className="fixed z-[70] bottom-4 right-4 max-w-[calc(100vw-2rem)] space-y-2 rounded-xl border border-zinc-700 bg-zinc-950 p-4 text-sm text-zinc-100 shadow-xl">
           <h2 className="font-semibold">Join requests</h2>
@@ -901,9 +919,7 @@ export function App() {
           <div className="vmax-workspace">
           <nav className="vmax-nav" aria-label="Main navigation">
             <button type="button" aria-pressed={page === "home"} onClick={() => { setPage("home"); setMode(defaultMode); }}><House size={20} />Home</button>
-            <button type="button" aria-pressed={page === "computers"} onClick={() => setPage("computers")}><Monitor size={20} />Computers</button>
             <button type="button" aria-pressed={page === "friends"} onClick={() => { setPage("friends"); setMode("join"); }}><Users size={20} />Friends</button>
-            <button type="button" aria-pressed={page === "accounts"} onClick={() => setPage("accounts")}><UserRound size={20} />Accounts</button>
             <button type="button" aria-pressed={page === "sessions"} onClick={openSessions}><Radio size={20} />Sessions</button>
           </nav>
           <main className="vmax-lobby vmax-workspace-content">
@@ -919,7 +935,13 @@ export function App() {
                   )}
                 </header>
               )}
-              <div ref={setAccountPanel} />
+              {page === "friends" && savedHosts.length === 0 && (
+                <section className="vmax-form" aria-label="Friends">
+                  <h2>No saved computers yet</h2>
+                  <p className="vmax-status">Join a host once with its invite link or QR code and it is saved here for one-click reconnects.</p>
+                  <button type="button" className="vmax-primary" onClick={openInvite}><Link2 size={16} /> Join with invite</button>
+                </section>
+              )}
               {page === "friends" && savedHosts.length > 0 && (
                 <section className="vmax-form" aria-label="Friends">
                   <div className="vmax-session-head">
