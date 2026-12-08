@@ -129,6 +129,8 @@ jobs:
           printf 'ANDROID_HOME=%s\n' "$ANDROID_HOME" >>"$GITHUB_ENV"
           printf 'NDK_HOME=%s/ndk/29.0.14206865\n' "$ANDROID_HOME" >>"$GITHUB_ENV"
           npm ci
+      - name: Check presets and performance modes
+        run: node tools/check-presets.mts
       - name: Build the Android ARM64 APK
         run: |
           npm run tauri -- android init --ci --skip-targets-install

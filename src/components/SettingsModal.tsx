@@ -418,7 +418,7 @@ export function SettingsModal({
       aria-modal="true"
       aria-labelledby="vmax-settings-title"
     >
-      <div className="vmax-settings-panel w-full max-w-4xl rounded-2xl border border-zinc-800 bg-zinc-900 shadow-2xl shadow-black/60 overflow-hidden flex flex-col max-h-[92dvh]">
+      <div className="vmax-settings-panel w-full max-w-4xl rounded-2xl border border-zinc-800 bg-zinc-900 shadow-2xl shadow-black/60 overflow-hidden flex flex-col h-[min(720px,92dvh)]">
         {/* Modal Header */}
         <div className="vmax-settings-header shrink-0 flex items-center justify-between border-b border-zinc-800 px-4 sm:px-6 py-4 sm:py-5">
           <div className="flex items-center gap-3 min-w-0">
