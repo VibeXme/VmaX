@@ -48,7 +48,6 @@ pub mod stun;
 pub mod telemetry;
 pub mod transport;
 mod vmax_audio_aaudio_opus;
-mod vmax_nvenc_ull;
 mod vmax_relay_ice;
 pub mod wan_transport;
 
@@ -578,6 +577,7 @@ pub fn run() {
             commands::scan_lan_hosts,
             commands::list_relay_rooms,
             commands::test_media_relay,
+            commands::test_turn_relay,
             commands::send_probe_packet,
             commands::subscribe_stream_frames,
             commands::acknowledge_stream_frame,
@@ -588,6 +588,7 @@ pub fn run() {
             commands::set_stream_input_paused,
             commands::set_host_only_input,
             commands::set_guest_input_permissions,
+            commands::answer_join_request,
             commands::set_touch_gamepad,
             commands::report_client_capabilities,
             commands::request_keyframe,
@@ -607,8 +608,6 @@ pub fn run() {
             #[cfg(any(target_os = "windows", target_os = "android"))]
             commands::layout_native_video,
 
-            commands::start_host_opus_audio,
-            commands::start_client_opus_audio,
             commands::push_opus_audio_packet,
             commands::get_opus_plc_stats,
             commands::get_crash_log,

@@ -414,6 +414,11 @@ export function StreamViewer({
   const keyboardCaptured = useRef(false);
   const captureRequest = useRef(0);
   const pressedMouse = useRef(new Set<number>());
+  // A game on the host hid its cursor, so the next click should lock ours.
+  const remoteCursorHidden = useRef(false);
+  const autoLocked = useRef(false);
+  // The player is still holding their keys when the game, not the player, ends the lock.
+  const keepHeldOnUnlock = useRef(false);
   const releaseMouse = useCallback(() => {
     for (const button of pressedMouse.current) {
       void dispatchRemoteInput({ kind: "mouse_button", button, pressed: false });
@@ -591,7 +596,7 @@ export function StreamViewer({
   }, [windowsClient, androidClient, connected, inputBlocked, viewerSharpness]);
 
   useEffect(() => {
-    if (!fullscreen || !connected || inputBlocked) releaseKeyboardCapture();
+    if (!connected || inputBlocked) releaseKeyboardCapture();
     if (!connected || inputBlocked) releaseMouse();
   }, [fullscreen, connected, inputBlocked, releaseKeyboardCapture, releaseMouse]);
 
@@ -616,6 +621,12 @@ export function StreamViewer({
       releaseKeyboardCapture();
       return;
     }
+    await captureShortcuts();
+  };
+
+  // Win, Alt+Tab and other system shortcuts go to the host while the stream window is in front.
+  const captureShortcuts = async () => {
+    if (!windowsClient || !connected || inputBlocked || keyboardCaptured.current) return;
     const shortcutScan = keyboardCodeToAtScancode(releaseKey);
     if (shortcutScan === null) return;
     setCaptureError("");
@@ -773,8 +784,26 @@ export function StreamViewer({
   };
 
   useEffect(() => {
+    if (!hasTauriRuntime()) return;
+    const stop = listen<boolean>("vmax://remote-cursor", ({ payload: visible }) => {
+      remoteCursorHidden.current = !visible;
+      if (visible && autoLocked.current) {
+        autoLocked.current = false;
+        keepHeldOnUnlock.current = document.pointerLockElement === canvasRef.current;
+        document.exitPointerLock?.();
+      }
+    });
+    return () => {
+      remoteCursorHidden.current = false;
+      void stop.then((unlisten) => unlisten()).catch(() => {});
+    };
+  }, []);
+
+  useEffect(() => {
     function handlePointerLockChange() {
-      setPointerLocked(document.pointerLockElement === canvasRef.current);
+      const locked = document.pointerLockElement === canvasRef.current;
+      if (!locked) autoLocked.current = false;
+      setPointerLocked(locked);
     }
     document.addEventListener("pointerlockchange", handlePointerLockChange);
     return () => {
@@ -1297,7 +1326,8 @@ export function StreamViewer({
     const pressedScancodes = new Set<number>();
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (keyboardCaptured.current) return;
+      // A working capture hook swallows keys, so a key here means Windows dropped the hook.
+      if (keyboardCaptured.current) releaseKeyboardCapture();
       if (isLocalSystemKey(event)) {
         releaseHeldKeys();
         return;
@@ -1373,6 +1403,10 @@ export function StreamViewer({
     };
     const releaseOnUnlock = () => {
       if (document.pointerLockElement !== canvasRef.current) {
+        if (keepHeldOnUnlock.current) {
+          keepHeldOnUnlock.current = false;
+          return;
+        }
         releaseHeldKeys();
         releaseMouse();
       }
@@ -1468,6 +1502,15 @@ export function StreamViewer({
       return;
     }
     const canvas = canvasRef.current;
+    void captureShortcuts();
+    if (canvas && remoteCursorHidden.current && document.pointerLockElement !== canvas) {
+      autoLocked.current = true;
+      mouseMotion.current = null;
+      canvas.focus({ preventScroll: true });
+      // Where lock is unavailable the host still turns positions into movement.
+      void Promise.resolve(canvas.requestPointerLock()).catch(() => { autoLocked.current = false; });
+      return;
+    }
     if (canvas && document.pointerLockElement === canvas) {
       void flushMouseMotion();
     } else {
@@ -2121,7 +2164,7 @@ export function StreamViewer({
                   </button>
                 )}
 
-                {windowsClient && fullscreen && (
+                {windowsClient && (
                   <div className="grid gap-2">
                     <button
                       type="button"

@@ -41,19 +41,26 @@ fn modifier(scan: u32) -> u8 {
     }
 }
 
+enum Action {
+    Forward,
+    PassThrough,
+    Release,
+}
+
 impl Capture {
-    fn key(&mut self, code: u32, pressed: bool) -> bool {
+    fn key(&mut self, code: u32, pressed: bool) -> Action {
         let modifiers = self
             .held
             .iter()
             .fold(0, |mask, &scan| mask | modifier(scan));
         if pressed && (code, modifiers) == self.shortcut {
-            return false;
+            return Action::Release;
         }
         if pressed {
             self.held.insert(code);
         } else if !self.held.remove(&code) {
-            return true;
+            // Pressed before capture began: the page sent the press, so it sends the release.
+            return Action::PassThrough;
         }
         let _ = self
             .sender
@@ -62,7 +69,7 @@ impl Capture {
                 pressed,
                 modifiers: 0,
             }));
-        true
+        Action::Forward
     }
 }
 
@@ -147,13 +154,17 @@ unsafe extern "system" fn keyboard_event(code: i32, wparam: WPARAM, lparam: LPAR
                 } else {
                     0
                 };
-                if !capture.key(
+                match capture.key(
                     prefix | (event.scanCode & 0xff),
                     !event.flags.contains(LLKHF_UP),
                 ) {
-                    slot.take();
+                    Action::Forward => true,
+                    Action::PassThrough => false,
+                    Action::Release => {
+                        slot.take();
+                        true
+                    }
                 }
-                true
             });
             if swallowed {
                 return LRESULT(1);
@@ -161,4 +172,25 @@ unsafe extern "system" fn keyboard_event(code: i32, wparam: WPARAM, lparam: LPAR
         }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+#[cfg(test)]
+#[test]
+fn keys_held_before_capture_are_released_by_the_page() {
+    let (sender, mut events) = mpsc::unbounded_channel();
+    let mut capture = Capture {
+        id: 1,
+        hook: HHOOK::default(),
+        hwnd: HWND::default(),
+        shortcut: (0x58, 6),
+        held: HashSet::new(),
+        sender,
+    };
+    assert!(matches!(capture.key(0x11, false), Action::PassThrough));
+    assert!(matches!(capture.key(0x11, true), Action::Forward));
+    assert!(matches!(capture.key(0x11, false), Action::Forward));
+    assert!(matches!(capture.key(0x1d, true), Action::Forward));
+    assert!(matches!(capture.key(0x38, true), Action::Forward));
+    assert!(matches!(capture.key(0x58, true), Action::Release));
+    assert!(matches!(events.try_recv(), Ok(CaptureEvent::Key(_))));
 }

@@ -28,7 +28,6 @@ use crate::network::{
     start_client_session as net_start_client, start_host_session as net_start_host,
     start_saved_client_session as net_start_saved_client,
 };
-use crate::opus_audio::{start_client_opus_audio_playback, start_host_opus_audio_capture};
 use crate::protocol::{AudioCodec, AudioPacket, AudioPacketHeader, ControlMessage, InputEvent, InputPacket,
     VideoCodec, audio_flags};
 use crate::signaling::{DiscoveredHost, LocalSignalingServer, RoomSummary};
@@ -61,6 +60,46 @@ const MIN_ENCODE_FPS_SCALE: f32 = 0.5;
 /// Coarse step per adjustment, so the guard converges in a few steps instead
 /// of oscillating around the budget.
 const ENCODE_FPS_SCALE_STEP: f32 = 0.15;
+
+/// Falls back to 30 FPS while the encoder cannot finish a frame inside the
+/// configured frame time. Late frames stutter more than a steady 30 FPS does.
+#[derive(Default)]
+struct EncodeFpsLimit {
+    limited: bool,
+    slow_since: Option<Instant>,
+    fast_since: Option<Instant>,
+}
+
+impl EncodeFpsLimit {
+    fn fps(&mut self, now: Instant, encode_ms: f32, fps: u16) -> u16 {
+        let budget_ms = 1000.0 / f32::from(fps.max(1));
+        if fps <= 30 || encode_ms <= 0.0 {
+            self.slow_since = None;
+            self.fast_since = None;
+        } else if encode_ms > budget_ms * 1.05 {
+            self.fast_since = None;
+            let since = *self.slow_since.get_or_insert(now);
+            self.limited |= now.saturating_duration_since(since) >= Duration::from_secs(2);
+        } else if encode_ms < budget_ms * 0.8 {
+            self.slow_since = None;
+            let since = *self.fast_since.get_or_insert(now);
+            self.limited &= now.saturating_duration_since(since) < Duration::from_secs(10);
+        }
+        if self.limited { fps.min(30) } else { fps }
+    }
+}
+
+#[test]
+fn slow_encoder_falls_back_to_thirty_fps_and_recovers() {
+    let start = Instant::now();
+    let mut limit = EncodeFpsLimit::default();
+    assert_eq!(limit.fps(start, 18.0, 60), 60);
+    assert_eq!(limit.fps(start + Duration::from_secs(2), 18.0, 60), 30);
+    assert_eq!(limit.fps(start + Duration::from_secs(3), 15.0, 60), 30);
+    assert_eq!(limit.fps(start + Duration::from_secs(4), 10.0, 60), 30);
+    assert_eq!(limit.fps(start + Duration::from_secs(14), 10.0, 60), 60);
+    assert_eq!(limit.fps(start + Duration::from_secs(20), 40.0, 30), 30);
+}
 
 fn default_upload_mbps() -> u32 { 30 }
 
@@ -333,6 +372,11 @@ impl Default for VmaXSettingsPayload {
 struct HostRuntimeControls {
     guest_input_mask: Arc<AtomicU8>,
     host_only_input: Arc<AtomicBool>,
+    /// A viewer that joined by code gets no video or input until the host allows it.
+    viewer_allowed: Arc<AtomicBool>,
+    /// Saved or invited viewers were already approved, so they skip the prompt.
+    viewer_trusted: bool,
+    viewer_live: Arc<AtomicBool>,
     #[cfg(target_os = "windows")]
     desktop_bounds: Arc<StdMutex<Option<windows::Win32::Foundation::RECT>>>,
     connected: Arc<AtomicBool>,
@@ -378,7 +422,9 @@ fn guest_input_category(event: &InputEvent) -> u8 {
 
 impl HostRuntimeControls {
     fn effective_guest_input(&self) -> u8 {
-        if self.host_only_input.load(Ordering::Acquire) {
+        if self.host_only_input.load(Ordering::Acquire)
+            || !self.viewer_allowed.load(Ordering::Acquire)
+        {
             0
         } else {
             self.guest_input_mask.load(Ordering::Acquire)
@@ -856,10 +902,12 @@ async fn spawn_host_capture_thread(
             let mut applied_sharpness = 0u8;
             // Smoothness guard state: encode-throughput scaling with hysteresis.
             let mut encode_fps_scale: f32 = 1.0;
+            let mut encode_fps_limit = EncodeFpsLimit::default();
             let mut last_scale_change = Instant::now();
             let mut over_budget_since: Option<Instant> = None;
             let mut under_budget_since: Option<Instant> = None;
 
+            let mut backlog_skips = 0u32;
             let mut capture_errors = 0;
             let mut capture_waiting_since: Option<Instant> = None;
             let mut encode_errors = 0;
@@ -916,6 +964,9 @@ async fn spawn_host_capture_thread(
                         encode_ms = encode_total_ms / watchdog_encoded.max(1) as f32,
                         enc_fps = (f64::from(watchdog_encoded) / elapsed.as_secs_f64()).round() as u32,
                         bitrate = current_bitrate,
+                        target_ms = pacing.interval().as_secs_f64() * 1000.0,
+                        backlog_skips = std::mem::take(&mut backlog_skips),
+                        late_total = pacing.late_slots(),
                         "HOST"
                     );
                     last_sent_packets = sent_packets;
@@ -969,6 +1020,7 @@ async fn spawn_host_capture_thread(
                 } else {
                     cadence.fps(now, desired_bps, next_fps, frame_pacing)
                 };
+                let pace_fps = encode_fps_limit.fps(now, ema_encode_ms, pace_fps);
                 let (next_max_w, next_max_h) = if lock_resolution {
                     // Resolution is fixed by settings: never downscale for
                     // bandwidth, keep encoding the host's configured size.
@@ -1253,6 +1305,7 @@ async fn spawn_host_capture_thread(
                 // frame that can only be dropped. Skipping a slot preserves
                 // the encoder's reference chain and avoids another IDR.
                 if controls.send_backlog.saturated() {
+                    backlog_skips += 1;
                     pacing.set_fps(pace_fps);
                     pacing.wait_next_frame();
                     continue;
@@ -1402,7 +1455,9 @@ async fn spawn_host_capture_thread(
                                 meta,
                                 frame_id,
                                 timestamp_us: ts_us,
-                                captured_at: enc_started,
+                                // Queue age starts after encode: the 30 ms send deadline at 30 fps is
+                                // shorter than a Media Foundation encode, which made every delta "stale".
+                                captured_at: Instant::now(),
                                 fps: pace_fps,
                                 codec: au.codec,
                                 is_keyframe: au.is_keyframe,
@@ -1633,6 +1688,9 @@ fn register_session<'a>(
             let mut held_inputs = HeldRemoteInputs::default();
             #[cfg(target_os = "windows")]
             let mut last_input_rejection: Option<Instant> = None;
+            // Told to the viewer so it can lock its mouse while a game hides the cursor.
+            #[cfg(target_os = "windows")]
+            let mut cursor_was_hidden = false;
             #[cfg(target_os = "windows")]
             let remote_taps = (ctx.role == SessionRole::Host).then(|| {
                 crate::input::text_focus::watch_remote_taps(session_tx.control_tx.clone())
@@ -1654,6 +1712,10 @@ fn register_session<'a>(
             let mut native_video_route: Option<bool> = None;
             #[cfg(target_os = "android")]
             let mut last_native_render_count = crate::android_jni::rendered_frames();
+            // Seconds in a row the hardware decoder got frames but showed none. One such
+            // second is normal while it waits for a keyframe after a lost frame.
+            #[cfg(target_os = "android")]
+            let mut native_stalled_seconds = 0u8;
             #[cfg(target_os = "android")]
             let mut native_progress = (
                 Instant::now(), 0u64, last_native_render_count, 0u64, crate::android_jni::playback_timing(),
@@ -1867,7 +1929,12 @@ fn register_session<'a>(
                                     let seconds = native_progress.0.elapsed().as_secs_f64();
                                     let fps = (count.saturating_sub(native_progress.2) as f64 / seconds).round() as u32;
                                     let previous = native_progress.4;
+                                    let received = snapshot.video_frames_rx.saturating_sub(native_progress.3);
+                                    let decoded = timing.decoded.saturating_sub(previous.decoded);
                                     tracing::info!(
+                                        dropped_total = snapshot.video_frames_dropped,
+                                        fec_total = snapshot.fec_recovered_shards,
+                                        udp_missing_total = snapshot.udp_missing_data_packets,
                                         recv_pkts = packets,
                                         recv_fps = (snapshot.video_frames_rx.saturating_sub(native_progress.3) as f64 / seconds).round() as u32,
                                         dec_fps = (timing.decoded.saturating_sub(previous.decoded) as f64 / seconds).round() as u32,
@@ -1878,12 +1945,18 @@ fn register_session<'a>(
                                         render_fps = fps, net_rtt_ms = snapshot.rtt_ms,
                                         path = ?snapshot.connection_path, "CLIENT"
                                     );
-                                    if packets > 0 && fps == 0 {
-                                        crate::android_jni::recover_stalled_decoder();
-                                        native_video_route = Some(false);
-                                        let _ = ctx.app.emit("vmax://native-video", NativeVideoState {
-                                            active: false, width: None, height: None,
-                                        });
+                                    // Only blame MediaCodec when whole frames reached it and none decoded;
+                                    // the frame-rendered callback alone is unreliable on vendor decoders.
+                                    let stalled = packets > 0 && received > 0 && fps == 0 && decoded == 0;
+                                    native_stalled_seconds = if stalled { native_stalled_seconds.saturating_add(1) } else { 0 };
+                                    if native_stalled_seconds >= 3 {
+                                        native_stalled_seconds = 0;
+                                        if crate::android_jni::recover_stalled_decoder() {
+                                            native_video_route = Some(false);
+                                            let _ = ctx.app.emit("vmax://native-video", NativeVideoState {
+                                                active: false, width: None, height: None,
+                                            });
+                                        }
                                         let _ = session_tx.control_tx.try_send(ControlMessage::RequestKeyframe {
                                             last_good_frame_id: None,
                                             reason: "MediaCodec output stalled".into(),
@@ -1928,6 +2001,7 @@ fn register_session<'a>(
                             player_rumble[presence.slot] = Rumble::default();
                             if presence.slot == 0 {
                                 held_inputs = HeldRemoteInputs::default();
+                                cursor_was_hidden = false;
                             }
                         }
                     }
@@ -1995,9 +2069,18 @@ fn register_session<'a>(
                             }
                         }
                         if let Some(ref host_ctrl) = ctx.host_controls {
-                            host_ctrl.connected.store(is_live, Ordering::Relaxed);
-                            if is_live {
+                            host_ctrl.viewer_live.store(is_live, Ordering::Release);
+                            if !is_live && !host_ctrl.viewer_trusted {
+                                // Every new viewer needs a fresh yes.
+                                host_ctrl.viewer_allowed.store(false, Ordering::Release);
+                            }
+                            let allowed = host_ctrl.viewer_allowed.load(Ordering::Acquire);
+                            host_ctrl.connected.store(is_live && allowed, Ordering::Relaxed);
+                            if is_live && allowed {
                                 host_ctrl.force_idr.store(true, Ordering::Release);
+                            }
+                            if is_live && !allowed {
+                                let _ = ctx.app.emit("vmax://join-request", ());
                             }
                         } else if is_live {
                             let codecs = ctx
@@ -2208,6 +2291,19 @@ fn register_session<'a>(
                                 } else {
                                     held_inputs.inject(&pkt, bounds)
                                 };
+                                let hidden = crate::input::cursor_hidden();
+                                if hidden != cursor_was_hidden
+                                    && session_tx
+                                        .control_tx
+                                        .try_send(ControlMessage::CursorPosition {
+                                            x_norm: 0.0,
+                                            y_norm: 0.0,
+                                            visible: !hidden,
+                                        })
+                                        .is_ok()
+                                {
+                                    cursor_was_hidden = hidden;
+                                }
                                 if !accepted
                                     && last_input_rejection
                                         .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
@@ -2358,6 +2454,11 @@ fn register_session<'a>(
                             && ctx.role == SessionRole::Host
                         {
                             session_tx.set_client_bitrate_limit((*mbps).clamp(1, 200) * 1_000_000);
+                        }
+                        if ctx.role == SessionRole::Client
+                            && let ControlMessage::CursorPosition { visible, .. } = &msg
+                        {
+                            let _ = ctx.app.emit("vmax://remote-cursor", *visible);
                         }
                         if ctx.role == SessionRole::Client
                             && let ControlMessage::TextFocus { tap_id, editable } = &msg
@@ -2801,6 +2902,8 @@ async fn start_host_session_internal(
     }
     let protocol = cfg.protocol;
     let initial_bps = cfg.initial_bitrate_bps;
+    // Owner's choice: anyone holding the invite link (it carries a 32-character key) joins without a prompt.
+    let viewer_trusted = true;
 
     let handle = net_start_host(cfg).await.map_err(|e| e.to_string())?;
     let initial = handle.telemetry.lock().await.clone();
@@ -2814,6 +2917,9 @@ async fn start_host_session_internal(
             GUEST_ALL
         })),
         host_only_input: Arc::new(AtomicBool::new(params.host_only_input)),
+        viewer_allowed: Arc::new(AtomicBool::new(viewer_trusted)),
+        viewer_trusted,
+        viewer_live: Arc::default(),
         #[cfg(target_os = "windows")]
         desktop_bounds: Arc::default(),
         connected: Arc::new(AtomicBool::new(false)),
@@ -3529,6 +3635,14 @@ pub async fn test_media_relay(endpoint: String) -> Result<RelayTest, String> {
         .map_err(|error| error.to_string())
 }
 
+/// Settings "Test TURN": returns the allocation round trip in milliseconds.
+#[tauri::command]
+pub async fn test_turn_relay(server: String, username: String, password: String) -> Result<u32, String> {
+    crate::turn_relay::check(&server, username, password)
+        .await
+        .map(|elapsed| elapsed.as_millis() as u32)
+}
+
 #[tauri::command]
 pub async fn list_relay_rooms(endpoint: String) -> Result<Vec<RoomSummary>, String> {
     let trimmed = endpoint.trim();
@@ -3635,9 +3749,6 @@ pub async fn set_fullscreen_keyboard_capture(
             return window
                 .run_on_main_thread(move || stop(capture_id))
                 .map_err(|error| error.to_string());
-        }
-        if !window.is_fullscreen().map_err(|error| error.to_string())? {
-            return Err("Enter fullscreen before capturing system shortcuts".into());
         }
         let telemetry = state
             .telemetry
@@ -3768,6 +3879,25 @@ pub fn set_guest_input_permissions(
     Ok(())
 }
 
+/// The host's answer to "Allow this viewer?". A refusal is handled by the UI stopping the session.
+#[tauri::command]
+pub fn answer_join_request(state: State<'_, AppState>, allow: bool) -> Result<(), String> {
+    let pipeline = state
+        .active_pipeline
+        .lock()
+        .map_err(|err| err.to_string())?;
+    let controls = pipeline
+        .as_ref()
+        .and_then(|pipeline| pipeline.host_controls.as_ref())
+        .ok_or_else(|| "No hosting session.".to_string())?;
+    controls.viewer_allowed.store(allow, Ordering::Release);
+    if allow && controls.viewer_live.load(Ordering::Acquire) {
+        controls.connected.store(true, Ordering::Relaxed);
+        controls.force_idr.store(true, Ordering::Release);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn set_host_only_input(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
     let pipeline = state
@@ -3797,17 +3927,41 @@ pub fn set_touch_gamepad(state: State<'_, AppState>, input: Option<TouchGamepadI
     }
 }
 
+/// Asks the Android activity for the panel's fastest refresh mode; 0 if unknown.
+#[cfg(target_os = "android")]
+async fn android_panel_refresh_hz(window: &tauri::WebviewWindow) -> u16 {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    let queued = window.with_webview(move |webview| {
+        webview.jni_handle().exec(move |env, activity, _webview| {
+            let _ = reply.send(crate::android_jni::max_refresh_hz(env, activity));
+        });
+    });
+    if queued.is_err() {
+        return 0;
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(1), result).await {
+        Ok(Ok(Ok(hz))) => hz,
+        _ => 0,
+    }
+}
+
 #[tauri::command]
 pub async fn report_client_capabilities(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     codecs: Vec<VideoCodec>,
     display: Option<crate::handshake::ClientDisplay>,
     native_decoder: Option<bool>,
 ) -> Result<(), String> {
     let mut normalized = codecs;
+    // The WebView's measured rate is often 60 on a 120 Hz phone, which capped streams at 60 FPS.
+    #[cfg(target_os = "android")]
+    let panel_hz = android_panel_refresh_hz(&window).await;
+    #[cfg(not(target_os = "android"))]
+    let _ = window;
     #[cfg(target_os = "android")]
     let display = display.map(|mut display| {
-        let refresh_hz = crate::haptics::android_refresh_hz();
+        let refresh_hz = crate::haptics::android_refresh_hz().max(panel_hz);
         if refresh_hz != 0 {
             display.max_refresh_hz = refresh_hz;
         }
@@ -4186,47 +4340,6 @@ pub fn layout_native_video(
     }).map_err(|error| error.to_string())
 }
 
-/// Start Opus audio capture on host
-#[tauri::command]
-pub async fn start_host_opus_audio(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    bitrate_kbps: u32,
-    output_id: Option<String>,
-    process_id: Option<u32>,
-    exclude_discord: bool,
-) -> Result<(), String> {
-    let (audio_tx, mut audio_rx) = tokio::sync::mpsc::channel(32);
-    
-    let handle = start_host_opus_audio_capture(
-        audio_tx,
-        bitrate_kbps,
-        output_id,
-        process_id,
-        exclude_discord,
-    )?;
-    
-    let active_tx = state.active_tx.clone();
-    tauri::async_runtime::spawn(async move {
-        while let Some(pkt) = audio_rx.recv().await {
-            if let Some(tx) = active_tx.lock().await.as_ref() {
-                let _ = tx.audio_tx.send(pkt).await;
-            }
-        }
-    });
-    
-    Ok(())
-}
-
-/// Start Opus audio playback on client with PLC
-#[tauri::command]
-pub async fn start_client_opus_audio(
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    let _handle = start_client_opus_audio_playback()?;
-    Ok(())
-}
-
 /// Push Opus audio packet to client playback buffer
 #[tauri::command]
 pub async fn push_opus_audio_packet(
@@ -4311,4 +4424,14 @@ pub async fn clear_crash_log() -> Result<(), String> {
         std::fs::remove_file(&path).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn unapproved_viewer_gets_no_input() {
+    let host = HostRuntimeControls::default();
+    host.guest_input_mask.store(GUEST_ALL, Ordering::Release);
+    assert_eq!(host.effective_guest_input(), 0);
+    host.viewer_allowed.store(true, Ordering::Release);
+    assert_eq!(host.effective_guest_input(), GUEST_ALL);
 }

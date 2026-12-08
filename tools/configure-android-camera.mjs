@@ -46,6 +46,8 @@ const decoderRule = `
     public static void onNativeVideoFrame(byte[], long, int, int, int, boolean);
     public static void layoutSurface(android.app.Activity, android.webkit.WebView, int, int, int, int, boolean);
     public static void resetSession();
+    public static void restartDecoder();
+    public static int maxRefreshHz(android.app.Activity);
 }
 `;
 const existingRules = readFileSync(proguard, "utf8");

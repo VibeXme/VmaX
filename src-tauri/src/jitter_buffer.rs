@@ -490,6 +490,19 @@ mod tests {
     }
 
     #[test]
+    fn burst_of_frames_is_kept_in_order() {
+        let now = Instant::now();
+        let (mut producer, mut consumer) = JitterProducer::new(now, 8);
+        for id in 1..=5 {
+            assert!(producer.push(frame(id, now, id == 1)));
+        }
+        assert_eq!(producer.superseded_frames(), 0);
+        for id in 1..=5 {
+            assert_eq!(consumer.next(now + MAX_HOLD).unwrap().frame_id, id);
+        }
+    }
+
+    #[test]
     fn single_slot_replaces_stale_video_and_resumes_on_keyframe() {
         let now = Instant::now();
         let (mut producer, mut consumer) = JitterProducer::new(now, 1);

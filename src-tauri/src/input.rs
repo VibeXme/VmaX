@@ -116,6 +116,38 @@ pub struct HeldRemoteInputs {
     /// host must ignore the later duplicate/older copy.
     last_input_seq: Option<u64>,
     last_position_seq: Option<u64>,
+    /// Last absolute viewer position, in desktop pixels.
+    last_absolute: Option<(i32, i32)>,
+}
+
+/// True while a game has hidden the cursor to read raw mouse movement.
+#[cfg(target_os = "windows")]
+pub fn cursor_hidden() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{CURSORINFO, GetCursorInfo};
+    let mut info = CURSORINFO {
+        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    // flags == 0 is hidden; touch "suppressed" is a different value.
+    unsafe { GetCursorInfo(&mut info) }.is_ok() && info.flags.0 == 0
+}
+
+/// Movement between two viewer positions. A jump over a quarter of the screen is a
+/// new click or touch, not a mouse movement, and would spin the game camera.
+#[cfg(target_os = "windows")]
+fn viewer_delta(previous: Option<(i32, i32)>, now: (i32, i32), size: (i32, i32)) -> Option<(i32, i32)> {
+    let (dx, dy) = (now.0 - previous?.0, now.1 - previous?.1);
+    ((dx, dy) != (0, 0) && dx.abs() <= size.0 / 4 && dy.abs() <= size.1 / 4).then_some((dx, dy))
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn hidden_cursor_turns_positions_into_movement() {
+    let size = (1920, 1080);
+    assert_eq!(viewer_delta(None, (10, 10), size), None);
+    assert_eq!(viewer_delta(Some((10, 10)), (22, 6), size), Some((12, -4)));
+    assert_eq!(viewer_delta(Some((10, 10)), (10, 10), size), None);
+    assert_eq!(viewer_delta(Some((10, 10)), (900, 10), size), None);
 }
 
 #[cfg(target_os = "windows")]
@@ -242,6 +274,18 @@ impl HeldRemoteInputs {
                 ..
             } if !self.buttons.contains(&0) => return true,
             _ => {}
+        }
+        // Games that lock the mouse ignore absolute positions: send movement instead.
+        if let InputEvent::MouseMoveAbs { x_norm, y_norm } = *event {
+            let area = bounds.unwrap_or_else(win32::virtual_desktop);
+            let point = desktop_point(x_norm, y_norm, Some(area));
+            let previous = self.last_absolute.replace((point.x, point.y));
+            if cursor_hidden() {
+                let size = (area.right - area.left, area.bottom - area.top);
+                return viewer_delta(previous, (point.x, point.y), size).is_none_or(|(dx, dy)| {
+                    win32::inject_win32_input(&InputEvent::MouseMoveRel { dx, dy }, bounds)
+                });
+            }
         }
         win32::inject_win32_input(event, bounds)
     }

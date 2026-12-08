@@ -19,7 +19,9 @@ use crate::{
 };
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
-const DIRECT_PROBE: Duration = Duration::from_millis(150);
+// Mobile data needs time for STUN and for both sides to open their NAT before falling back to relay.
+const STUN_PROBE: Duration = Duration::from_millis(1000);
+const DIRECT_PROBE: Duration = Duration::from_millis(1000);
 const MAX_MESSAGE: usize = 32 * 1024;
 
 pub(super) async fn write<T: Serialize>(send: &mut SendStream, message: &T) -> Result<()> {
@@ -145,7 +147,7 @@ pub(super) async fn negotiate(
         .map(|grant| vec![format!("{}:{}", grant.domain, grant.udp_port)]);
     let stun = stun.as_deref().unwrap_or(&config.stun_servers);
     let local = if config.enable_stun && !config.relay_only {
-        match timeout(DIRECT_PROBE, gather_candidates(&socket, stun, true)).await {
+        match timeout(STUN_PROBE, gather_candidates(&socket, stun, true)).await {
             Ok(candidates) => candidates,
             Err(_) => gather_candidates(&socket, &[], false).await,
         }

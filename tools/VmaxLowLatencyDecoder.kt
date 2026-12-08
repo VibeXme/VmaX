@@ -10,10 +10,13 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.provider.Settings
+import android.view.Display
 import android.view.Gravity
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.WindowManager
 import android.webkit.WebView
 import android.widget.FrameLayout
 
@@ -35,9 +38,12 @@ object VmaxLowLatencyDecoder {
     private data class Output(val index: Int, val pts: Long)
 
     private val inputs = ArrayDeque<Int>()
-    private var pending: AccessUnit? = null
+    // Access units waiting for a MediaCodec input buffer (decoder start can take 100+ ms).
+    private val queued = ArrayDeque<AccessUnit>()
+    // A Wi-Fi stall delivers a burst of frames; at ~14 ms each the decoder catches up, so
+    // only a backlog of about a second is worth throwing away.
+    private const val MAX_QUEUED = 30
     private var inputPosted = false
-    private var pendingReferenceGap = false
     private var output: Output? = null
     private val submitPending = Runnable {
         synchronized(this) {
@@ -139,6 +145,38 @@ object VmaxLowLatencyDecoder {
         web.setBackgroundColor(Color.TRANSPARENT)
     }
 
+    /** Fastest mode at the current resolution, within the phone's own refresh limit setting. */
+    private fun fastestMode(activity: Activity): Display.Mode? {
+        @Suppress("DEPRECATION")
+        val display = (if (Build.VERSION.SDK_INT >= 30) activity.display else null)
+            ?: activity.windowManager.defaultDisplay ?: return null
+        val current = display.mode
+        val limit = Settings.System.getFloat(activity.contentResolver, "peak_refresh_rate", 0f)
+            .takeIf { it > 0f } ?: Float.MAX_VALUE
+        return display.supportedModes
+            .filter { it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight }
+            .filter { it.refreshRate <= limit + 0.5f }
+            .maxByOrNull { it.refreshRate }
+    }
+
+    /** Called from Rust: the refresh rate the host may stream at. 0 when unknown. */
+    @JvmStatic
+    fun maxRefreshHz(activity: Activity): Int =
+        runCatching { fastestMode(activity)?.refreshRate?.let { Math.round(it) } ?: 0 }.getOrDefault(0)
+
+    /** Without a request Android keeps apps at 60 Hz even on a 120 Hz panel. */
+    private fun preferFastestMode(activity: Activity, streaming: Boolean) {
+        val window = activity.window ?: return
+        // Screen-off locks the app out of the network (sendmsg EPERM), so stay awake while streaming.
+        if (streaming) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val modeId = if (streaming) runCatching { fastestMode(activity)?.modeId }.getOrNull() ?: 0 else 0
+        val attributes = window.attributes
+        if (attributes.preferredDisplayModeId == modeId) return
+        attributes.preferredDisplayModeId = modeId
+        window.attributes = attributes
+    }
+
     @JvmStatic
     fun layoutSurface(activity: Activity, web: WebView, x: Int, y: Int, width: Int, height: Int, visible: Boolean) {
         ui.post {
@@ -152,6 +190,7 @@ object VmaxLowLatencyDecoder {
             val target = view ?: return@post
             if (webView !== web) return@post
             val root = target.parent as? FrameLayout ?: return@post
+            preferFastestMode(activity, visible)
             if (!visible) {
                 target.layoutParams = FrameLayout.LayoutParams(1, 1)
                 return@post
@@ -172,9 +211,16 @@ object VmaxLowLatencyDecoder {
     @JvmStatic
     @Synchronized
     fun resetSession() {
+        restartDecoder()
+        ui.post { view?.layoutParams = FrameLayout.LayoutParams(1, 1) }
+    }
+
+    // Mid-stream recovery: keep the video view's size, or the picture goes black.
+    @JvmStatic
+    @Synchronized
+    fun restartDecoder() {
         release()
         failures = 0
-        ui.post { view?.layoutParams = FrameLayout.LayoutParams(1, 1) }
     }
 
     @JvmStatic
@@ -188,47 +234,51 @@ object VmaxLowLatencyDecoder {
             5 -> Format(MediaFormat.MIMETYPE_VIDEO_AV1, width, height, 0)
             else -> return
         }
-        if (!keyframe) {
-            if (pending != null) {
-                // The new delta references an access unit we couldn't submit.
-                // Keep a pending IDR if present and wait for clean recovery.
-                if (waitingForKeyframe && pendingReferenceGap) return
-                if (pending?.keyframe == true) pendingReferenceGap = true else pending = null
+        if (keyframe) {
+            // An IDR needs nothing older: drop the backlog for latency.
+            queued.clear()
+            waitingForKeyframe = false
+        } else {
+            if (waitingForKeyframe || stream != (queued.lastOrNull()?.format ?: format)) return
+            if (queued.size >= MAX_QUEUED) {
+                // The decoder fell too far behind; resync on the next IDR.
+                queued.clear()
                 waitingForKeyframe = true
                 nativeNotifyDecoderReset()
                 return
             }
-            if (waitingForKeyframe || stream != format) return
         }
-        pending = AccessUnit(bytes, timestampUs, stream, keyframe)
-        pendingReferenceGap = false
+        queued.addLast(AccessUnit(bytes, timestampUs, stream, keyframe))
         if (!inputPosted) inputPosted = outputHandler.post(submitPending)
     }
 
     private fun submit() {
-        val frame = pending ?: return
         val target = surface ?: return
-        if (frame.format != format) {
-            if (!frame.keyframe) return
-            val gap = pendingReferenceGap
-            release()
-            pending = frame
-            pendingReferenceGap = gap
-            start(frame.format, target)
+        while (true) {
+            val frame = queued.firstOrNull() ?: return
+            if (frame.format != format) {
+                if (!frame.keyframe) {
+                    queued.removeFirst()
+                    continue
+                }
+                val backlog = queued.toList()
+                release()
+                queued.addAll(backlog)
+                waitingForKeyframe = false
+                start(frame.format, target)
+            }
+            val active = decoder ?: return
+            val index = inputs.removeFirstOrNull() ?: return
+            queued.removeFirst()
+            val input = checkNotNull(active.getInputBuffer(index))
+            input.clear()
+            input.put(frame.bytes)
+            remember(submitted, frame.pts)
+            active.queueInputBuffer(
+                index, 0, frame.bytes.size, frame.pts,
+                if (frame.keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0,
+            )
         }
-        val active = decoder ?: return
-        val index = inputs.removeFirstOrNull() ?: return
-        pending = null
-        val input = checkNotNull(active.getInputBuffer(index))
-        input.clear()
-        input.put(frame.bytes)
-        remember(submitted, frame.pts)
-        active.queueInputBuffer(
-            index, 0, frame.bytes.size, frame.pts,
-            if (frame.keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0,
-        )
-        waitingForKeyframe = pendingReferenceGap
-        pendingReferenceGap = false
     }
 
     private fun start(stream: Format, target: Surface) {
@@ -294,11 +344,10 @@ object VmaxLowLatencyDecoder {
             configure(settings)
         } catch (error: RuntimeException) {
             // Some vendor codecs reject the operating-rate hint.
-            val frame = pending
-            val gap = pendingReferenceGap
+            val backlog = queued.toList()
             release()
-            pending = frame
-            pendingReferenceGap = gap
+            queued.addAll(backlog)
+            waitingForKeyframe = false
             configure(baseFormat())
         }
         active.setOnFrameRenderedListener({ source, pts, renderTime ->
@@ -354,8 +403,7 @@ object VmaxLowLatencyDecoder {
         decoder = null
         format = null
         waitingForKeyframe = true
-        pending = null
-        pendingReferenceGap = false
+        queued.clear()
         inputs.clear()
         output = null
         inputPosted = false

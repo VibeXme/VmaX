@@ -164,7 +164,11 @@ export function TouchGamepad({ layout, opacity, size, editor }: {
   function control(id: Control) {
     const placement = layout.placements[id];
     if (placement?.hidden && !editor) return null;
-    const [x, y] = controlPosition(id, layout, portrait);
+    const spot = controlPosition(id, layout, portrait);
+    const [x, y] = spot.length === 2
+      ? [`${spot[0]}%`, `${spot[1]}%`]
+      : [`calc(${spot[0] === "bl" ? "0%" : spot[0] === "br" ? "100%" : "50%"} ${spot[0] === "br" ? "-" : "+"} ${spot[1]} * var(--pad-button))`,
+        `calc(100% - ${spot[2]} * var(--pad-button))`];
     const stick = isStick(id);
     const side = id === "leftStick" ? "left" : "right";
     const [stickX, stickY] = display[side];
@@ -186,7 +190,7 @@ export function TouchGamepad({ layout, opacity, size, editor }: {
         data-selected={editor?.selected === id}
         data-hidden={placement?.hidden === true}
         className="touch-gamepad-control"
-        style={{ "--control-x": `${x}%`, "--control-y": `${y}%`, "--control-scale": (placement?.scale ?? 100) / 100 } as CSSProperties}
+        style={{ "--control-x": x, "--control-y": y, "--control-scale": (placement?.scale ?? 100) / 100 } as CSSProperties}
         onPointerDown={(event) => {
           if (editor) editor.down(event, id);
           else if (stick) startStick(event, side);
@@ -210,6 +214,7 @@ export function TouchGamepad({ layout, opacity, size, editor }: {
       aria-label="Touch gamepad"
       className="touch-gamepad"
       data-editing={Boolean(editor)}
+      data-portrait={portrait}
       style={{ "--pad-opacity": (layout.opacity ?? opacity) / 100, "--pad-scale": size / 100 } as CSSProperties}
       onTouchStart={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.preventDefault()}

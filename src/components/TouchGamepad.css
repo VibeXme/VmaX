@@ -1,6 +1,13 @@
 .touch-gamepad {
-  --pad-button: calc(clamp(29px, min(5.7vw, 12dvh), 72px) * var(--pad-scale));
-  --pad-stick: calc(clamp(62px, min(13vw, 30dvh), 150px) * var(--pad-scale));
+  /*
+   * Default spots are measured in button widths from a corner. The width is
+   * capped so both clusters always fit the area: landscape needs 15.2 widths
+   * across and 6.8 up, portrait 9.6 across and 8.8 up.
+   */
+  --pad-base: clamp(29px, min(5.7vw, 12dvh), 72px);
+  --pad-button: min(calc(var(--pad-base) * var(--pad-scale)), calc(100cqw / 15.2), calc(100cqh / 6.8));
+  --pad-stick: calc(var(--pad-button) * 2.4);
+  container-type: size;
   position: absolute;
   z-index: 20;
   inset: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
@@ -97,8 +104,6 @@
 .controller-editor .touch-gamepad {
   top: calc(env(safe-area-inset-top) + 52px);
   bottom: calc(env(safe-area-inset-bottom) + 100px);
-  --pad-stick: calc(clamp(52px, min(12vw, 24dvh), 142px) * var(--pad-scale));
-  --pad-button: calc(clamp(25px, min(5.2vw, 10dvh), 62px) * var(--pad-scale));
 }
 
 .controller-editor-header,
@@ -182,11 +187,12 @@
 .controller-editor-row input { accent-color: #2d92ff; }
 .controller-editor-row input[type="range"] { width: clamp(42px, 10vw, 110px); }
 
+.touch-gamepad[data-portrait="true"] {
+  --pad-base: clamp(31px, 10vw, 56px);
+  --pad-button: min(calc(var(--pad-base) * var(--pad-scale)), calc(100cqw / 9.6), calc(100cqh / 8.8));
+}
+
 @media (orientation: portrait) {
-  .touch-gamepad {
-    --pad-button: calc(clamp(31px, 10vw, 56px) * var(--pad-scale));
-    --pad-stick: calc(clamp(60px, 20vw, 100px) * var(--pad-scale));
-  }
   .controller-editor .touch-gamepad { bottom: calc(env(safe-area-inset-bottom) + 142px); }
 }
 

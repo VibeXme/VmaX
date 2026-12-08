@@ -170,7 +170,9 @@ pub mod win {
         D3D11_UNORDERED_ACCESS_VIEW_DESC1, D3D11_UNORDERED_ACCESS_VIEW_DESC1_0,
         ID3D11ComputeShader, ID3D11Device, ID3D11Device3, ID3D11DeviceContext,
         ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
+        D3D11_TEXTURE2D_DESC,
     };
+    use crate::capture::win::open_nvidia_d3d11_device;
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_R8_UNORM,
         DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16_UNORM,
@@ -446,6 +448,8 @@ pub mod win {
         _nv_device: ID3D11Device,
         nv_context: ID3D11DeviceContext,
         input_texture: ID3D11Texture2D,
+        /// Staging copy on the capture GPU when the display is not driven by the NVIDIA one.
+        bridge: Option<ID3D11Texture2D>,
         _yuv_texture: ID3D11Texture2D,
         yuv_converter: YuvConverter,
         registered_res: NV_ENC_REGISTERED_PTR,
@@ -632,12 +636,20 @@ pub mod win {
             let api =
                 try_init_nvenc().ok_or_else(|| "nvEncodeAPI64.dll not available".to_string())?;
 
-            if capturer.adapter_vendor_id != NVIDIA_VENDOR_ID {
-                return Err("NVENC requires an NVIDIA display adapter for GPU-only input".into());
-            }
-            let nv_device = capturer.device.clone();
-            let nv_context = capturer.context.clone();
-            let input_texture = capturer.texture().clone();
+            // Hybrid laptops drive the display from the integrated GPU: copy each frame
+            // through system memory to the NVIDIA GPU, still far cheaper than a CPU encode.
+            let (nv_device, nv_context, input_texture, bridge) =
+                if capturer.adapter_vendor_id == NVIDIA_VENDOR_ID {
+                    (capturer.device.clone(), capturer.context.clone(), capturer.texture().clone(), None)
+                } else {
+                    let (device, context, _) = open_nvidia_d3d11_device()?;
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { capturer.texture().GetDesc(&mut desc) };
+                    let (w, h) = (capturer.encode_width, capturer.encode_height);
+                    let input = create_capture_texture(&device, w, h, false, desc.Format)?;
+                    let staging = create_capture_texture(&capturer.device, w, h, true, desc.Format)?;
+                    (device, context, input, Some(staging))
+                };
 
             let main10 = codec == VideoCodec::HevcMain10;
             let full_chroma = codec == VideoCodec::Hevc444;
@@ -996,6 +1008,7 @@ pub mod win {
                 _nv_device: nv_device,
                 nv_context,
                 input_texture,
+                bridge,
                 _yuv_texture: yuv_texture,
                 yuv_converter,
                 registered_res: reg.registeredResource,
@@ -1127,10 +1140,24 @@ pub mod win {
 
         fn encode(
             &mut self,
-            _capturer: &mut DxgiCapturer,
+            capturer: &mut DxgiCapturer,
             timestamp_us: u64,
         ) -> Result<Option<EncodedAccessUnit>, String> {
             let t_encode_start = Instant::now();
+
+            if let Some(staging) = &self.bridge {
+                use windows::Win32::Graphics::Direct3D11::{D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE};
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                unsafe {
+                    capturer.context.CopyResource(staging, capturer.texture());
+                    capturer
+                        .context
+                        .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                        .map_err(|e| format!("Map bridge frame failed: {e}"))?;
+                    self.nv_context.UpdateSubresource(&self.input_texture, 0, None, mapped.pData, mapped.RowPitch, 0);
+                    capturer.context.Unmap(staging, 0);
+                }
+            }
 
             self.yuv_converter.convert(
                 &self.nv_context,
@@ -1306,8 +1333,157 @@ pub mod win {
         sequence_header: Vec<u8>,
         cpu_bgra: Vec<u8>,
         nv12_buf: Vec<u8>,
+        /// BGRA->NV12 on the capture GPU; the CPU converter cost ~40 ms per 1080p frame.
+        gpu_nv12: Option<GpuNv12>,
+        gpu_nv12_failed: bool,
         provides_samples: bool,
         last_encode_ms: f32,
+    }
+
+    #[cfg(test)]
+    mod gpu_nv12_tests {
+        use super::*;
+
+        /// GPU NV12 must match the CPU BT.709 converter it replaces, within rounding.
+        #[test]
+        fn gpu_nv12_matches_cpu_converter() {
+            let Ok(mut capturer) = DxgiCapturer::new(1280, 720, None) else {
+                eprintln!("no capturable display; skipping");
+                return;
+            };
+            let (w, h) = (capturer.encode_width as usize, capturer.encode_height as usize);
+            let bgra: Vec<u8> = (0..w * h)
+                .flat_map(|i| {
+                    let (x, y) = (i % w, i / w);
+                    [(x * 7) as u8, (y * 3) as u8, ((x + y) * 5) as u8, 255]
+                })
+                .collect();
+            unsafe {
+                capturer.context.UpdateSubresource(capturer.texture(), 0, None, bgra.as_ptr().cast(), (w * 4) as u32, 0)
+            };
+            let mut cpu = Vec::new();
+            let started = Instant::now();
+            let mut readback = Vec::new();
+            capturer.read_bgra_into(&mut readback).unwrap();
+            bgra_to_nv12(&bgra, w, h, &mut cpu);
+            let cpu_ms = started.elapsed().as_secs_f32() * 1000.0;
+            let converter = GpuNv12::new(&capturer).unwrap();
+            let mut gpu = Vec::new();
+            converter.read(&capturer, &mut gpu).unwrap();
+            let started = Instant::now();
+            converter.read(&capturer, &mut gpu).unwrap();
+            eprintln!("{w}x{h}: CPU path {cpu_ms:.2} ms, GPU path {:.2} ms", started.elapsed().as_secs_f32() * 1000.0);
+            assert_eq!(gpu.len(), cpu.len());
+            let worst = gpu.iter().zip(&cpu).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(worst <= 2, "GPU and CPU NV12 differ by up to {worst}");
+        }
+
+        /// Benchmark: 1080p30 moving frames through the MF encoder. Run with --ignored --nocapture.
+        #[test]
+        #[ignore]
+        fn encoder_1080p30_moving_content() {
+            let Ok(mut capturer) = DxgiCapturer::new(1920, 1080, None) else {
+                eprintln!("no capturable display; skipping");
+                return;
+            };
+            let (w, h) = (capturer.encode_width as usize, capturer.encode_height as usize);
+            let mut encoder: Box<dyn WinVideoEncoder> = match NvencD3d11Encoder::new(&capturer, VideoCodec::Hevc, 30, 15_000_000, preset_p4_guid(), Default::default()) {
+                Ok(nvenc) => Box::new(nvenc),
+                Err(err) => {
+                    eprintln!("NVENC unavailable: {err}");
+                    Box::new(MftVideoEncoder::new(w as u32, h as u32, 30, 15_000_000, VideoCodec::Hevc, false, false).unwrap())
+                }
+            };
+            eprintln!("{}", encoder.pipeline_label());
+            let mut encode_total = 0f32;
+            let (mut bytes, mut keys, mut frames, mut slowest) = (0usize, 0, 0, 0f32);
+            let started = Instant::now();
+            for n in 0..90usize {
+                let bgra: Vec<u8> = (0..w * h)
+                    .flat_map(|i| {
+                        let (x, y) = (i % w + n * 8, i / w + n * 3);
+                        [(x ^ y) as u8, (x * 3) as u8, (y * 5) as u8, 255]
+                    })
+                    .collect();
+                unsafe {
+                    capturer.context.UpdateSubresource(capturer.texture(), 0, None, bgra.as_ptr().cast(), (w * 4) as u32, 0)
+                };
+                // Second half: congestion-style bitrate updates every 5 frames.
+                if n >= 45 && n % 5 == 0 {
+                    encoder.set_bitrate_bps(if n % 10 == 0 { 12_000_000 } else { 15_000_000 }).unwrap();
+                }
+                let t = Instant::now();
+                if let Some(unit) = encoder.encode(&mut capturer, n as u64 * 33_333).unwrap() {
+                    frames += 1;
+                    bytes += unit.payload.len();
+                    keys += unit.is_keyframe as usize;
+                    if unit.is_keyframe {
+                        eprintln!("keyframe at frame {n}: {} KB", unit.payload.len() / 1024);
+                    }
+                }
+                let ms = t.elapsed().as_secs_f32() * 1000.0;
+                encode_total += ms;
+                slowest = slowest.max(ms);
+            }
+            let secs = started.elapsed().as_secs_f32();
+            eprintln!(
+                "{w}x{h}: {frames}/90 frames out, {keys} keyframes, avg {} KB/frame, {:.1} Mbps at 30 fps, average encode {:.1} ms, slowest {slowest:.1} ms, loop {:.1} fps",
+                bytes / frames.max(1) / 1024,
+                bytes as f32 * 8.0 / 3.0 / 1e6,
+                encode_total / 90.0,
+                90.0 / secs
+            );
+        }
+    }
+
+    /// Converts the captured frame to NV12 on its own GPU and reads back only NV12.
+    struct GpuNv12 {
+        source: ID3D11Texture2D,
+        nv12: ID3D11Texture2D,
+        staging: ID3D11Texture2D,
+        converter: YuvConverter,
+    }
+
+    impl GpuNv12 {
+        fn new(capturer: &DxgiCapturer) -> Result<Self, String> {
+            let (w, h) = (capturer.encode_width, capturer.encode_height);
+            if w % 2 != 0 || h % 2 != 0 {
+                return Err(format!("odd frame size {w}x{h} needs the CPU crop"));
+            }
+            let source = capturer.texture().clone();
+            let (nv12, converter) =
+                match YuvConverter::compute(&capturer.device, &source, w, h, VideoCodec::Hevc) {
+                    Ok(conversion) => conversion,
+                    Err(_) => {
+                        let texture = create_capture_texture(&capturer.device, w, h, false, DXGI_FORMAT_NV12)?;
+                        let processor =
+                            VideoScaler::new(&capturer.device, &capturer.context, &texture, w, h, w, h)?;
+                        (texture, YuvConverter::VideoProcessor(processor))
+                    }
+                };
+            let staging = create_capture_texture(&capturer.device, w, h, true, DXGI_FORMAT_NV12)?;
+            Ok(Self { source, nv12, staging, converter })
+        }
+
+        fn read(&self, capturer: &DxgiCapturer, out: &mut Vec<u8>) -> Result<(), String> {
+            use windows::Win32::Graphics::Direct3D11::{D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE};
+            let context = &capturer.context;
+            let (w, h) = (capturer.encode_width as usize, capturer.encode_height as usize);
+            self.converter.convert(context, &self.source, w as u32, h as u32)?;
+            unsafe { context.CopyResource(&self.staging, &self.nv12) };
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe { context.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
+                .map_err(|e| format!("Map NV12 staging failed: {e}"))?;
+            let pitch = mapped.RowPitch as usize;
+            let src = mapped.pData as *const u8;
+            out.resize(w * h * 3 / 2, 0);
+            // A mapped NV12 texture stores the UV rows right after the Y rows, same pitch.
+            for row in 0..h + h / 2 {
+                unsafe { core::ptr::copy_nonoverlapping(src.add(row * pitch), out.as_mut_ptr().add(row * w), w) };
+            }
+            unsafe { context.Unmap(&self.staging, 0) };
+            Ok(())
+        }
     }
 
     unsafe impl Send for MftVideoEncoder {}
@@ -1491,6 +1667,8 @@ pub mod win {
                 sequence_header,
                 cpu_bgra: Vec::new(),
                 nv12_buf: Vec::new(),
+                gpu_nv12: None,
+                gpu_nv12_failed: false,
                 provides_samples,
                 last_encode_ms: 0.0,
             })
@@ -1702,13 +1880,34 @@ pub mod win {
             _timestamp_us: u64,
         ) -> Result<Option<EncodedAccessUnit>, String> {
             let t_encode_start = Instant::now();
-            capturer.read_bgra_into(&mut self.cpu_bgra)?;
-            bgra_to_nv12(
-                &self.cpu_bgra,
-                self.width as usize,
-                self.height as usize,
-                &mut self.nv12_buf,
-            );
+            if !self.gpu_nv12_failed
+                && self.gpu_nv12.as_ref().is_none_or(|gpu| gpu.source != *capturer.texture())
+            {
+                // Built lazily and rebuilt when capture recovers onto a new texture.
+                self.gpu_nv12 = GpuNv12::new(capturer)
+                    .inspect_err(|err| warn!(%err, "GPU NV12 conversion unavailable; using the CPU"))
+                    .ok();
+                self.gpu_nv12_failed = self.gpu_nv12.is_none();
+            }
+            let on_gpu = match self.gpu_nv12.as_ref().map(|gpu| gpu.read(capturer, &mut self.nv12_buf)) {
+                Some(Ok(())) => true,
+                Some(Err(err)) => {
+                    warn!(%err, "GPU NV12 readback failed; using the CPU");
+                    self.gpu_nv12 = None;
+                    self.gpu_nv12_failed = true;
+                    false
+                }
+                None => false,
+            };
+            if !on_gpu {
+                capturer.read_bgra_into(&mut self.cpu_bgra)?;
+                bgra_to_nv12(
+                    &self.cpu_bgra,
+                    self.width as usize,
+                    self.height as usize,
+                    &mut self.nv12_buf,
+                );
+            }
 
             if self.force_keyframe_next
                 && let Some(ref api) = self.codec_api

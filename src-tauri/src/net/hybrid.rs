@@ -776,8 +776,9 @@ async fn connect_client(
         .context("Missing invitation key")?;
     set_phase(ConnectionPhase::HolePunching, telemetry, events).await;
     let endpoint = super::bind_client().await?;
+    // Over mobile data the relay and address lookup can take well over 10 s.
     let connection = tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(25),
         endpoint.connect(ticket.endpoint_addr().clone(), ALPN),
     )
     .await??;

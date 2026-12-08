@@ -2110,6 +2110,7 @@ impl VideoSyncRequest {
                 reason: "video frame missing, corrupt, or superseded".into(),
             }).is_ok()
         {
+            tracing::info!("keyframe requested: video frame missing, corrupt, or superseded");
             self.last_sent = Some(now);
         }
     }
@@ -2323,6 +2324,7 @@ fn handle_video_outcome(
             }
             let keyframe = frame.is_keyframe;
             if keyframe {
+                tracing::info!(frame_id = frame.frame_id, bytes = frame.payload.len(), "keyframe received");
                 sync.waiting_for_keyframe = false;
             }
             let overflow = queue_received_video(latest_video, event_tx, frame);
@@ -3162,8 +3164,11 @@ async fn run_quic_multiplex_loop(
                 overrides.apply_bitrate_policy(&mut decision);
                 let (ceiling, fixed) = overrides.bitrate_policy();
                 if role == SessionRole::Host && !fixed {
+                    // A full send queue means the path cannot carry the bitrate, even when
+                    // RTT still looks normal. Treat it as congestion so the bitrate drops.
                     let congested = path_loss_permille > 20 || decision.loss_pct > 2.0
-                        || qstats.path.rtt > qstats.path.min_rtt + Duration::from_millis(25);
+                        || qstats.path.rtt > qstats.path.min_rtt + Duration::from_millis(25)
+                        || overrides.backlog.saturated();
                     decision.target_bitrate_bps = stream_rate.update(Instant::now(), reported_target, ceiling, stream_codec, congested);
                     decision.encoder_reconfigure_recommended = decision.target_bitrate_bps != reported_target;
                     if decision.encoder_reconfigure_recommended {

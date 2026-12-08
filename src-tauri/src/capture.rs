@@ -256,6 +256,20 @@ impl Drop for WindowsTimerPeriod {
 #[cfg(target_os = "windows")]
 pub mod win {
     mod worker { include!("capture/worker.rs"); }
+
+    /// Capture polls every 2 ms, so sharpening frames are spaced past one 30 FPS frame
+    /// or the encoder would never see them.
+    fn refinement_due(left: u8, since_picture: Duration) -> bool {
+        left > 0 && since_picture >= Duration::from_millis(35)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn sharpening_frames_wait_for_the_next_frame_slot() {
+        assert!(!refinement_due(2, Duration::from_millis(2)));
+        assert!(refinement_due(2, Duration::from_millis(35)));
+        assert!(!refinement_due(0, Duration::from_secs(1)));
+    }
     pub use worker::CaptureWorker;
     mod display_mode { include!("capture/display_mode.rs"); }
     pub(crate) use display_mode::DisplayMode;
@@ -575,6 +589,8 @@ pub mod win {
         static_screen: bool,
         /// Remaining repeated frames before switching to an idle cadence.
         refinement_frames_left: u8,
+        /// When the last new or sharpening frame was emitted.
+        last_picture: Instant,
         /// Mouse pointer bitmap, captured separately by Desktop Duplication.
         pointer_shape: Option<std::sync::Arc<crate::cursor::PointerShape>>,
         /// Pointer position in desktop (native) pixels.
@@ -920,6 +936,7 @@ pub mod win {
                 surface_size: (0, 0),
                 static_screen: false,
                 refinement_frames_left: 2,
+                last_picture: Instant::now(),
                 pointer_shape: None,
                 pointer_position: (0, 0),
                 pointer_visible: false,
@@ -1054,8 +1071,9 @@ pub mod win {
                 self.static_screen = true;
                 self.refinement_frames_left = 2;
             }
-            if self.refinement_frames_left > 0 {
+            if refinement_due(self.refinement_frames_left, self.last_picture.elapsed()) {
                 self.refinement_frames_left -= 1;
+                self.last_picture = Instant::now();
                 return true;
             }
             if is_constant_fps() || force_frame {
@@ -1145,6 +1163,7 @@ pub mod win {
                     }
                     self.has_valid_frame = true;
                     self.refinement_frames_left = 2;
+                    self.last_picture = Instant::now();
                     Ok(true)
                 }
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {

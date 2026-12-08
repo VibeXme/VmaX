@@ -94,6 +94,7 @@ impl CaptureWorker {
             surface_size: (0, 0),
             static_screen: false,
             refinement_frames_left: 0,
+            last_picture: Instant::now(),
             pointer_shape: None,
             pointer_position: (0, 0),
             pointer_visible: false,
@@ -135,13 +136,16 @@ impl CaptureWorker {
                             source.set_pointer_overlay(pointer_overlay);
                             previous_pointer_overlay = Some(pointer_overlay);
                         }
-                        // DXGI wakes for a desktop present. Shorter waits keep
-                        // the static-screen path responsive above 60 Hz.
                         let target_fps = fps.load(Ordering::Relaxed).max(1);
                         let wait_ms = (1000 / u32::from(target_fps)).clamp(1, 16);
                         let started = Instant::now();
-                        let result = source.capture_frame(wait_ms, false);
+                        // Never block in AcquireNextFrame: it holds the device's multithread
+                        // lock for the whole wait and stalls every GPU call of the encoder.
+                        let result = source.capture_frame(0, false);
                         let capture_time = started.elapsed();
+                        if !matches!(result, Ok(true)) || source.static_screen {
+                            thread::sleep(Duration::from_millis(2));
+                        }
                         let retry = matches!(&result, Ok(false)) && !source.has_valid_frame();
                         {
                             let mut slot = mailbox.lock().unwrap_or_else(|e| e.into_inner());

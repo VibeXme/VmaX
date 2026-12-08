@@ -20,6 +20,9 @@ $script:WindowsBuildSucceeded = $false
 # Prerequisite download URLs (version-pinned for reproducibility)
 $VC_REDIST_X64_URL = 'https://aka.ms/vs/17/release/vc_redist.x64.exe'
 # NSIS is installed via winget (NSIS.NSIS) - no download needed
+# cloudflared is embedded by src-tauri/src/internet.rs; the build fails without it. Pinned by hash.
+$CLOUDFLARED_URL = 'https://github.com/cloudflare/cloudflared/releases/download/2026.10.7/cloudflared-windows-amd64.exe'
+$CLOUDFLARED_SHA256 = '2493DBC168923BB3E59E5E7716F71DECED92992EEA9ACD6E9D74F84AC7751343'
 
 function Invoke-Tauri([string[]]$Arguments) {
     & npm.cmd run tauri -- @Arguments
@@ -65,6 +68,21 @@ function Download-Prerequisites {
             Invoke-WebRequest -Uri $VC_REDIST_X64_URL -OutFile $vcRedistPath -UseBasicParsing
             if ($LASTEXITCODE) { throw "VC++ Redist download failed with exit code $LASTEXITCODE." }
         } catch { throw "Failed to download VC++ Redistributable: $_" }
+    }
+
+    # cloudflared (embedded by internet.rs; *.exe is gitignored, so fetch and verify it here)
+    $cloudflaredPath = Join-Path $PSScriptRoot 'src-tauri\resources\cloudflared.exe'
+    $cloudflaredHash = if (Test-Path $cloudflaredPath) { (Get-FileHash $cloudflaredPath -Algorithm SHA256).Hash } else { '' }
+    if ($cloudflaredHash -ne $CLOUDFLARED_SHA256) {
+        Write-Host 'Downloading cloudflared 2026.10.7...'
+        Invoke-WebRequest -Uri $CLOUDFLARED_URL -OutFile $cloudflaredPath -UseBasicParsing
+        if ((Get-FileHash $cloudflaredPath -Algorithm SHA256).Hash -ne $CLOUDFLARED_SHA256) {
+            throw "cloudflared.exe hash mismatch; expected $CLOUDFLARED_SHA256."
+        }
+    }
+    $cloudflaredSig = Get-AuthenticodeSignature $cloudflaredPath
+    if ($cloudflaredSig.Status -ne 'Valid' -or $cloudflaredSig.SignerCertificate.Subject -notmatch 'Cloudflare, Inc') {
+        throw 'cloudflared.exe is not validly signed by Cloudflare, Inc.'
     }
 
     # NSIS (installed via winget - NSIS.NSIS)

@@ -165,8 +165,45 @@ jobs:
           path: VmaX-Android-arm64.apk
           if-no-files-found: error
 
+  linux-app:
+    # Oldest supported runner: an AppImage only runs on distros with this glibc or newer.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install Linux build libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf \
+            libasound2-dev libudev-dev libdbus-1-dev libssl-dev libxdo-dev cmake file rpm
+          rustup update stable
+          npm ci
+      - name: Build AppImage, deb and rpm
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+          NO_STRIP: true
+        run: |
+          npm run tauri -- build --ci --bundles appimage,deb,rpm -- --locked
+          b=src-tauri/target/release/bundle
+          cp $b/appimage/*.AppImage VmaX-Linux-x86_64.AppImage
+          cp $b/deb/*.deb VmaX-Linux-amd64.deb
+          cp $b/rpm/*.rpm VmaX-Linux-x86_64.rpm
+          chmod +x VmaX-Linux-x86_64.AppImage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vmax-linux
+          path: |
+            VmaX-Linux-x86_64.AppImage
+            VmaX-Linux-amd64.deb
+            VmaX-Linux-x86_64.rpm
+          if-no-files-found: error
+
   publish-release:
-    needs: [relay-tests, rebuild-release-binaries, android-apk]
+    needs: [relay-tests, rebuild-release-binaries, android-apk, linux-app]
     if: github.repository == 'VibeXme/VmaX' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
@@ -178,7 +215,7 @@ jobs:
       - name: Verify release files
         shell: pwsh
         run: |
-          Get-Item VmaX.exe, VmaX-Android-arm64.apk, VmaX-Relay-Linux-x86_64.tar.gz | Format-Table Name,Length,LastWriteTime
+          Get-Item VmaX.exe, VmaX-Android-arm64.apk, VmaX-Relay-Linux-x86_64.tar.gz, VmaX-Linux-x86_64.AppImage, VmaX-Linux-amd64.deb, VmaX-Linux-x86_64.rpm | Format-Table Name,Length,LastWriteTime
           if ((Get-Item VmaX.exe).Length -lt 1000000) { throw 'VmaX.exe is unexpectedly small.' }
           if ((Get-Item VmaX-Android-arm64.apk).Length -lt 1000000) { throw 'APK is unexpectedly small.' }
 
@@ -194,5 +231,5 @@ jobs:
             Write-Output "Release $tag already exists."
             exit 0
           }
-          gh release create $tag VmaX.exe VmaX-Android-arm64.apk VmaX-Relay-Linux-x86_64.tar.gz --target $env:GITHUB_SHA --title "VmaX $version" --notes-file release-notes.md --latest --repo VibeXme/VmaX
+          gh release create $tag VmaX.exe VmaX-Android-arm64.apk VmaX-Relay-Linux-x86_64.tar.gz VmaX-Linux-x86_64.AppImage VmaX-Linux-amd64.deb VmaX-Linux-x86_64.rpm --target $env:GITHUB_SHA --title "VmaX $version" --notes-file release-notes.md --latest --repo VibeXme/VmaX
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

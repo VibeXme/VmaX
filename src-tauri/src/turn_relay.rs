@@ -292,6 +292,21 @@ impl Drop for TurnRelay {
     }
 }
 
+/// Settings "Test TURN": one real UDP allocation with the same parser and timeout rules as sessions.
+pub(crate) async fn check(server: &str, username: String, password: String) -> Result<Duration, String> {
+    let server = server.trim();
+    let url = if server.starts_with("turn:") { server.to_owned() } else { format!("turn:{server}") };
+    let endpoint = udp_turn_endpoint(&url).ok_or("Use turn:host:3478 over UDP. IPv6 and TCP/TLS are not supported.")?;
+    let started = std::time::Instant::now();
+    // Longer than ALLOCATION_TIMEOUT: a manual test can wait for a distant relay.
+    let relay = timeout(Duration::from_secs(5), TurnRelay::allocate(endpoint, username, password))
+        .await
+        .map_err(|_| "No answer within 5 s. Check the host, port and firewall.".to_string())?
+        .map_err(|error| format!("TURN refused the allocation: {error}"))?;
+    drop(relay);
+    Ok(started.elapsed())
+}
+
 // Do not ask an internet relay to send probes to a peer's advertised LANs.
 pub(crate) fn is_public_peer(addr: SocketAddr) -> bool {
     let std::net::IpAddr::V4(ip) = crate::stun::canonical_addr(addr).ip() else {
@@ -312,6 +327,13 @@ pub(crate) fn is_public_peer(addr: SocketAddr) -> bool {
 mod tests {
     use super::*;
     use crate::relay_upgrade::{RelayUpgrade, UdpRoutes};
+
+    #[tokio::test]
+    async fn test_turn_rejects_unsupported_addresses_before_touching_the_network() {
+        for bad in ["turn:[::1]:3478", "turns:relay.example:5349", "turn:relay.example:3478?transport=tcp", "turn:"] {
+            assert!(check(bad, String::new(), String::new()).await.is_err(), "{bad} should be refused");
+        }
+    }
     use crate::signaling::DatagramRoute;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;

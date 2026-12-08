@@ -17,15 +17,17 @@ use iroh_tickets::{Ticket, endpoint::EndpointTicket};
 
 pub(crate) const STREAM_ALPN: &[u8] = b"vmax/stream/1";
 const RELAY_READY_TIMEOUT: Duration = Duration::from_secs(3);
+// The invite carries the relay address; without it the invite only works on the same network.
+const HOST_RELAY_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) async fn bind_host() -> Result<Endpoint> {
-    let endpoint = bind_endpoint().await?;
+    let endpoint = bind_endpoint(HOST_RELAY_READY_TIMEOUT).await?;
     endpoint.set_alpns(vec![STREAM_ALPN.to_vec()]);
     Ok(endpoint)
 }
 
 pub(crate) async fn bind_client() -> Result<Endpoint> {
-    bind_endpoint().await
+    bind_endpoint(RELAY_READY_TIMEOUT).await
 }
 
 pub(crate) fn host_ticket(endpoint: &Endpoint) -> String {
@@ -39,13 +41,13 @@ pub(crate) fn parse_host_ticket(invite: &str) -> Result<EndpointTicket> {
         .context("Invalid VmaX endpoint ticket")
 }
 
-async fn bind_endpoint() -> Result<Endpoint> {
+async fn bind_endpoint(relay_wait: Duration) -> Result<Endpoint> {
     let endpoint = Endpoint::bind(presets::N0)
         .await
         .context("Could not bind the VmaX Iroh endpoint")?;
 
     // Iroh's online future waits for a home relay, which is unnecessary on LAN.
-    if tokio::time::timeout(RELAY_READY_TIMEOUT, endpoint.online())
+    if tokio::time::timeout(relay_wait, endpoint.online())
         .await
         .is_err()
     {

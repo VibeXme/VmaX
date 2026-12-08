@@ -44,9 +44,9 @@ const DEFAULT_NVENC: NvencSettings = {
 
 export const DEFAULT_VMAX_CONFIG: VmaXConfig = {
   video: {
-    resolution: "1440p",
+    resolution: "1080p",
     framerate: 60,
-    bitrateMbps: 24,
+    bitrateMbps: 40,
     hostUploadMbps: 30,
     strictQuality: false,
     encoder: "hardware",
@@ -54,7 +54,7 @@ export const DEFAULT_VMAX_CONFIG: VmaXConfig = {
     chroma: "420",
     framePacing: "motion",
     sharpness: 30,
-    viewerSharpness: 45,
+    viewerSharpness: 55,
     upscaling: "off",
     renderer: "auto",
     lockResolution: true,
@@ -66,10 +66,10 @@ export const DEFAULT_VMAX_CONFIG: VmaXConfig = {
     streamComputerAudio: true,
     outputDeviceId: "",
     gameOnly: false,
-    excludeDiscord: false,
+    excludeDiscord: true,
     gamePid: "",
     aiNoiseSuppression: false,
-    bitrateKbps: 192,
+    bitrateKbps: 96,
   },
   network: {
     protocol: "auto",
@@ -83,7 +83,7 @@ export const DEFAULT_VMAX_CONFIG: VmaXConfig = {
   },
   customization: {
     statsOverlay: true,
-    theme: "neon",
+    theme: "mono",
     controllerOpacity: 85,
     controllerSize: 100,
     hapticsEnabled: true,

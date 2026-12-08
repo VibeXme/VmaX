@@ -13,11 +13,9 @@ export function HostSetup({ disabled }: { disabled: boolean }) {
     } catch (error) { setStatus(String(error)); }
     finally { setPending(false); }
   }
-  return <div className="mt-3 space-y-2 text-xs text-zinc-400">
-    <div className="flex flex-wrap gap-2">
+  return <div className="contents">
       {[["controller_driver_status", "Check controller driver"], ["install_controller_driver", "Install controller driver"]].map(([command, label]) =>
-        <button key={command} type="button" disabled={disabled || pending} onClick={() => void run(command)} className="rounded-lg border border-zinc-700 px-3 py-2 text-zinc-200 disabled:opacity-50">{label}</button>)}
-    </div>
-    <p role="status" aria-live="polite">{status}</p>
+        <button key={command} type="button" disabled={disabled || pending} onClick={() => void run(command)} className="vmax-secondary">{label}</button>)}
+    <p role="status" aria-live="polite" className="vmax-status basis-full empty:hidden">{status}</p>
   </div>;
 }

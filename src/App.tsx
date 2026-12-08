@@ -7,7 +7,7 @@ import {
   ArrowRight,
   ChevronDown,
   Globe,
-  House,
+  Star,
   Link2,
   Monitor,
   ScanLine,
@@ -26,7 +26,6 @@ import { SavedConnectionsPanel } from "./components/SavedConnectionsPanel";
 import { QrScanner } from "./components/QrScanner";
 import { StreamViewer } from "./components/StreamViewer";
 import { TitleBar } from "./components/TitleBar";
-import { VmaXLogo } from "./components/VmaXLogo";
 import { MAX_STREAM_BITRATE_MBPS, STREAM_FRAMERATES, useVmaXConfig } from "./config/defaults";
 import type {
   DiscoveredHost,
@@ -175,6 +174,7 @@ export function App() {
   const [matchViewerDisplay, setMatchViewerDisplay] = useState(false);
   const [hostOnlyInput, setHostOnlyInput] = useState(false);
   const [guestControllerOnly, setGuestControllerOnly] = useState(false);
+  const [viewerRequest, setViewerRequest] = useState(false);
   const [guestPermissions, setGuestPermissions] = useState<GuestPermissions>({ keyboard: true, mouse: true, controller: true });
   const [displayError, setDisplayError] = useState("");
 
@@ -348,7 +348,9 @@ export function App() {
         expires: Date.now() + 4_000,
       };
       setPlayerNotices((previous) => [...previous.slice(-7), notice]);
+      if (!payload.joined && payload.slot === 0) setViewerRequest(false);
     });
+    const unlistenJoin = listen("vmax://join-request", () => setViewerRequest(true));
 
     const unlistenTel = listen<NetworkTelemetry>("vmax://telemetry", (event) => {
       if (stopping.current) return;
@@ -413,6 +415,7 @@ export function App() {
 
     return () => {
       unlistenPresence.then((f) => f()).catch(() => {});
+      unlistenJoin.then((f) => f()).catch(() => {});
       unlistenTel.then((f) => f()).catch(() => {});
       unlistenHw.then((f) => f()).catch(() => {});
       unlistenLog.then((f) => f()).catch(() => {});
@@ -836,6 +839,16 @@ export function App() {
           </div>
         ))}
       </div>
+      {viewerRequest && (
+        <aside role="alertdialog" aria-label="Viewer wants to connect" className="fixed z-[90] bottom-4 right-4 max-w-[calc(100vw-2rem)] space-y-3 rounded-xl border border-zinc-700 bg-zinc-950 p-4 text-sm text-zinc-100 shadow-xl">
+          <h2 className="font-semibold">Someone wants to connect</h2>
+          <p>They will see this screen and can use the keyboard, mouse and controller.</p>
+          <div className="vmax-chip-row">
+            <button type="button" className="vmax-primary" onClick={() => { setViewerRequest(false); void invoke("answer_join_request", { allow: true }).catch((error) => setUiError(String(error))); }}>Allow</button>
+            <button type="button" className="vmax-secondary" onClick={() => { setViewerRequest(false); void invoke("answer_join_request", { allow: false }).catch(() => {}); void handleStop(); }}>Deny and stop hosting</button>
+          </div>
+        </aside>
+      )}
       {canHost && friendRequests.length > 0 && (
         <aside aria-label="Friend requests" className="fixed z-[70] bottom-4 right-4 max-w-[calc(100vw-2rem)] space-y-2 rounded-xl border border-zinc-700 bg-zinc-950 p-4 text-sm text-zinc-100 shadow-xl">
           <h2 className="font-semibold">Join requests</h2>
@@ -918,52 +931,45 @@ export function App() {
           <TitleBar settingsOpen={settingsOpen} onOpenSettings={() => openSettings()} />
           <div className="vmax-workspace">
           <nav className="vmax-nav" aria-label="Main navigation">
-            <button type="button" aria-pressed={page === "home"} onClick={() => { setPage("home"); setMode(defaultMode); }}><House size={20} />Home</button>
+            <button type="button" aria-pressed={page === "home"} onClick={() => { setPage("home"); setMode("join"); }}><Link2 size={20} />Connect</button>
+            {canHost && <button type="button" aria-pressed={page === "sessions"} onClick={openSessions}><Radio size={20} />Host</button>}
             <button type="button" aria-pressed={page === "friends"} onClick={() => { setPage("friends"); setMode("join"); }}><Users size={20} />Friends</button>
-            <button type="button" aria-pressed={page === "sessions"} onClick={openSessions}><Radio size={20} />Sessions</button>
           </nav>
           <main className="vmax-lobby vmax-workspace-content">
             <section className="vmax-panel">
               {page === "home" && (
                 <header className="vmax-home">
-                  <div className="vmax-brand">
-                    <VmaXLogo size={72} className="vmax-brand-logo" />
-                    <div><h1>Quick Connect</h1><p>Join a computer with an invite or find one nearby.</p></div>
-                  </div>
-                  {canHost && (
-                    <button type="button" className="vmax-secondary" onClick={openSessions}><Radio size={16} /> Host a stream</button>
-                  )}
+                  <div><h1>Connect to a computer</h1><p>Paste the host’s invite, scan its QR code, or pick a computer on your network.</p></div>
+                </header>
+              )}
+              {page === "friends" && (
+                <header className="vmax-home">
+                  <div><h1>Friends</h1><p>Computers you have joined before. Connect again in one click.</p></div>
+                  {savedHosts.length > 0 && <button type="button" className="vmax-secondary" onClick={() => openSettings("connections")}>Manage</button>}
                 </header>
               )}
               {page === "friends" && savedHosts.length === 0 && (
-                <section className="vmax-form" aria-label="Friends">
+                <section className="vmax-empty" aria-label="Friends">
                   <h2>No saved computers yet</h2>
-                  <p className="vmax-status">Join a host once with its invite link or QR code and it is saved here for one-click reconnects.</p>
+                  <p>Join a host once with its invite link or QR code and it shows up here.</p>
                   <button type="button" className="vmax-primary" onClick={openInvite}><Link2 size={16} /> Join with invite</button>
                 </section>
               )}
               {page === "friends" && savedHosts.length > 0 && (
                 <section className="vmax-form" aria-label="Friends">
-                  <div className="vmax-session-head">
-                    <h2>Saved connections</h2>
-                    <div className="vmax-chip-row">
-                      <button type="button" className="vmax-secondary" onClick={openInvite}>Join with invite</button>
-                      <button type="button" className="vmax-secondary" onClick={() => openSettings("connections")}>Manage friends</button>
-                    </div>
-                  </div>
-                  {savedHosts.length > 0 && <div className="vmax-switch" aria-label="Filter friends">
-                    <button type="button" aria-pressed={!favoritesOnly} onClick={() => setFavoritesOnly(false)}>All friends</button>
+                  <div className="vmax-switch" aria-label="Filter friends">
+                    <button type="button" aria-pressed={!favoritesOnly} onClick={() => setFavoritesOnly(false)}>All</button>
                     <button type="button" aria-pressed={favoritesOnly} onClick={() => setFavoritesOnly(true)}>Favorites</button>
-                  </div>}
-                  {visibleHosts.length === 0 && <p className="vmax-status">No favorites yet.</p>}
-                  {visibleHosts.map((device) => (
+                  </div>
+                  {visibleHosts.length === 0 && <p className="vmax-status">No favorites yet. Star a computer to pin it here.</p>}
+                  {visibleHosts.length > 0 && <div className="vmax-list">{visibleHosts.map((device) => (
                     <div className="vmax-computer" key={device.fingerprint}>
-                      <Monitor size={25} /><div><strong>{device.name}</strong><small>{device.endpoint.startsWith("wss:") ? "Internet" : "Local network"}</small></div>
+                      <Monitor size={20} /><div><strong>{device.name}</strong><small>{device.endpoint.startsWith("wss:") ? "Internet" : "Local network"}{requestedFriends.includes(device.fingerprint) ? " · request sent" : ""}</small></div>
                       <button type="button" className="vmax-secondary" aria-label={favorites.includes(device.fingerprint) ? "Remove favorite" : "Add favorite"} aria-pressed={favorites.includes(device.fingerprint)} onClick={() => {
                         const next = favorites.includes(device.fingerprint) ? favorites.filter((id) => id !== device.fingerprint) : [...favorites, device.fingerprint];
                         setFavorites(next);
                         try { localStorage.setItem("vmax.favorites", JSON.stringify(next)); } catch { /* Keep the current selection. */ }
-                      }}>{favorites.includes(device.fingerprint) ? "★" : "☆"}</button>
+                      }}><Star size={15} fill={favorites.includes(device.fingerprint) ? "currentColor" : "none"} /></button>
                       <div className="vmax-chip-row">
                         {requestedFriends.includes(device.fingerprint) && (
                           <button type="button" className="vmax-secondary" onClick={() => setRequestedFriends((previous) => previous.filter((id) => id !== device.fingerprint))}>Stop waiting</button>
@@ -978,7 +984,8 @@ export function App() {
                         )}
                       </div>
                     </div>
-                  ))}
+                  ))}</div>}
+                  <button type="button" className="vmax-secondary justify-self-start" onClick={openInvite}><Link2 size={16} /> Join with invite</button>
                   {canHost && saved.autoHostEndpoint && (
                     <button type="button" className="vmax-secondary" disabled={busy || isSessionActive}
                       onClick={() => {
@@ -992,11 +999,12 @@ export function App() {
               )}
               {(page === "home" || page === "sessions") && (page === "sessions" && mode === "host" ? (
                 <>
-                  <div className="vmax-intro">
-                    <div><h1>Hosting</h1><p>{config.video.resolution} · {config.video.framerate} FPS</p></div>
-                  </div>
-                  <div className="vmax-form">
-                    <label htmlFor="vmax-capture-display">Monitor to share</label>
+                  <header className="vmax-home">
+                    <div><h1>Host this PC</h1><p>Share this screen at {config.video.resolution === "native" ? "native resolution" : config.video.resolution} and {config.video.framerate} FPS. You approve each viewer before they see anything.</p></div>
+                  </header>
+                  <div className="vmax-group vmax-form">
+                    <div className="vmax-row">
+                      <span><strong><label htmlFor="vmax-capture-display">Monitor to share</label></strong><small>Automatic picks the main display</small></span>
                     <div className="vmax-field-row">
                       <select id="vmax-capture-display" value={captureDisplay} disabled={busy || isSessionActive}
                         onChange={(event) => setCaptureDisplay(event.target.value)}>
@@ -1010,21 +1018,22 @@ export function App() {
                       <button type="button" className="vmax-secondary" aria-label="Refresh monitors" disabled={busy || isSessionActive}
                         onClick={() => void refreshDisplays()}><RefreshCw size={16} /></button>
                     </div>
-                    {displayError && <p className="vmax-error" role="alert">{displayError}</p>}
-                    <label className="flex items-center gap-2">
+                    </div>
+                    <label className="vmax-row">
+                      <span><strong>Match the viewer’s screen</strong><small>Resize the shared monitor to one viewer’s stream (pick a monitor first)</small></span>
                       <input type="checkbox" checked={matchViewerDisplay} disabled={!captureDisplay || busy || isSessionActive}
-                        onChange={(event) => setMatchViewerDisplay(event.target.checked)} /> Match the display to one viewer’s stream
+                        onChange={(event) => setMatchViewerDisplay(event.target.checked)} />
                     </label>
-                    <label className="flex items-center gap-2">
+                    <label className="vmax-row">
+                      <span><strong>Host-only input</strong><small>Viewers can watch but not control this PC</small></span>
                       <input type="checkbox" checked={hostOnlyInput} disabled={busy || isSessionActive}
-                        onChange={(event) => setHostOnlyInput(event.target.checked)} /> Host-only input
+                        onChange={(event) => setHostOnlyInput(event.target.checked)} />
                     </label>
                   </div>
-                  <div>
-                    <button type="button" aria-label="Start Hosting" className="vmax-tile vmax-tile-primary w-full" disabled={busy || isSessionActive} onClick={() => void handleStartHost()}>
-                      <Globe size={20} /><span>Start Hosting<small>Local and internet</small></span><ArrowRight size={16} />
-                    </button>
-                  </div>
+                  {displayError && <p className="vmax-error" role="alert">{displayError}</p>}
+                  <button type="button" aria-label="Start Hosting" className="vmax-tile vmax-tile-primary" disabled={busy || isSessionActive} onClick={() => void handleStartHost()}>
+                    <Globe size={20} /><span>Start Hosting<small>Works on your network and over the internet</small></span><ArrowRight size={16} />
+                  </button>
                 </>
               ) : (
                 <>
@@ -1035,7 +1044,7 @@ export function App() {
 
                   {joinTab === "invite" ? (
                     <form className="vmax-form" onSubmit={(event) => { event.preventDefault(); if (!busy && !isSessionActive) void handleJoin(); }}>
-                      <label htmlFor="vmax-invite">Invite link or local code</label>
+                      <label htmlFor="vmax-invite">Invite link or code</label>
                       <div className="vmax-field-row vmax-invite-row">
                         <input id="vmax-invite" value={inviteInput} onChange={(event) => setInviteInput(event.target.value)} placeholder="XXXX-XXXX or vmax://join/…" inputMode="url" enterKeyHint="go" autoCapitalize="none" autoCorrect="off" spellCheck={false} disabled={busy || isSessionActive} />
                         <button type="button" className="vmax-secondary" disabled={busy || isSessionActive} onClick={pasteInvite}>Paste</button>
@@ -1057,6 +1066,7 @@ export function App() {
                         <button type="button" className="vmax-secondary" onClick={() => void runDiscoveryScan()} disabled={busy || scanning || isSessionActive}><RefreshCw size={15} /> Refresh</button>
                       </div>
                       {scanError && <p className="vmax-error" role="alert">{scanError}</p>}
+                      {discoveredHosts.length + relayRooms.length > 0 && <div className="vmax-list">
                       {discoveredHosts.map((host) => (
                         <button key={host.endpoint + host.code} type="button" className="vmax-device" disabled={busy || isSessionActive} onClick={() => void handleJoin(undefined, false, { code: host.code, endpoint: host.endpoint })}>
                           <Wifi size={17} /><span>{host.name ?? "VmaX host"}<small>{host.code}</small></span><ArrowRight size={15} />
@@ -1067,6 +1077,7 @@ export function App() {
                           <Globe size={17} /><span>{room.name ?? "VmaX host"}<small>{room.code}</small></span><ArrowRight size={15} />
                         </button>
                       ))}
+                      </div>}
                     </div>
                   )}
                 </>
@@ -1081,61 +1092,88 @@ export function App() {
 
               {(page === "home" || page === "sessions") && <details className="vmax-disclosure">
                 <summary><SlidersHorizontal size={16} /> {page === "sessions" && mode === "host" ? "Host options" : "Network options"}<ChevronDown size={15} /></summary>
-                <div className="vmax-form">
-                  <label htmlFor="vmax-endpoint">Relay address</label>
-                  <input id="vmax-endpoint" value={signalingUrl} onChange={(event) => { chooseSignalingUrl(event.target.value); setRelayTestResult(null); }} disabled={busy || isSessionActive || relayTesting} placeholder="ws://127.0.0.1:8787" />
-                  <button type="button" className="vmax-secondary" disabled={busy || isSessionActive || relayTesting || !signalingUrl.trim()}
-                    onClick={() => void testRelay()}>{relayTesting ? "Testing relay…" : "Test relay"}</button>
-                  {relayTestResult && <p className="vmax-status" role="status">{relayTestResult}</p>}
-                  <button type="button" className="vmax-secondary" disabled={busy || isSessionActive} onClick={() => { chooseSignalingUrl(DEFAULT_SIGNALING_URL); setRelayOnly(false); }}>Use local Wi-Fi or hotspot</button>
+                <div className="vmax-form vmax-options">
+                  <p className="vmax-section-label">Connection</p>
+                  <div className="vmax-group">
+                    <div className="vmax-row vmax-row-stack">
+                      <span><strong><label htmlFor="vmax-endpoint">Relay address</label></strong><small>Used to find each other over the internet</small></span>
+                      <div className="vmax-field-row">
+                        <input id="vmax-endpoint" value={signalingUrl} onChange={(event) => { chooseSignalingUrl(event.target.value); setRelayTestResult(null); }} disabled={busy || isSessionActive || relayTesting} placeholder="ws://127.0.0.1:8787" />
+                        <button type="button" className="vmax-secondary" disabled={busy || isSessionActive || relayTesting || !signalingUrl.trim()}
+                          onClick={() => void testRelay()}>{relayTesting ? "Testing…" : "Test relay"}</button>
+                      </div>
+                      {relayTestResult && <p className="vmax-status" role="status">{relayTestResult}</p>}
+                    </div>
+                    {page === "sessions" && mode === "host" && (
+                      <>
+                        <label className="vmax-row">
+                          <span><strong>Try direct internet</strong><small>Lowest delay when both networks allow it</small></span>
+                          <input type="checkbox" checked={enableStun} disabled={isSessionActive || useRelayOnly} onChange={(event) => setEnableStun(event.target.checked)} />
+                        </label>
+                        <label className="vmax-row">
+                          <span><strong>Always use the relay</strong><small>Slower, but works on strict networks</small></span>
+                          <input type="checkbox" checked={relayOnly} disabled={busy || isSessionActive} onChange={(event) => setRelayOnly(event.target.checked)} />
+                        </label>
+                        <label className="vmax-row">
+                          <span><strong>Guest controller only</strong><small>Guests get a controller but no keyboard or mouse</small></span>
+                          <input type="checkbox" checked={guestControllerOnly} disabled={busy || isSessionActive}
+                            onChange={(event) => setGuestControllerOnly(event.target.checked)} />
+                        </label>
+                      </>
+                    )}
+                  </div>
+                  <div className="vmax-chip-row">
+                    <button type="button" className="vmax-secondary" disabled={busy || isSessionActive} onClick={() => { chooseSignalingUrl(DEFAULT_SIGNALING_URL); setRelayOnly(false); }}>Use local Wi-Fi or hotspot</button>
+                    {page === "sessions" && mode === "host" && <button type="button" className="vmax-secondary" onClick={() => openSettings("connections")}>Manage relay addresses</button>}
+                  </div>
                   {page === "sessions" && mode === "host" && (
                     <>
-                      <button type="button" className="vmax-secondary" onClick={() => openSettings("connections")}>Manage relay addresses</button>
-                      <label className="flex items-center gap-2">
-                        <input type="checkbox" checked={guestControllerOnly} disabled={busy || isSessionActive}
-                          onChange={(event) => setGuestControllerOnly(event.target.checked)} /> Guest controller only
-                      </label>
-                      <div className="vmax-inline">
-                        <label><input type="checkbox" checked={enableStun} disabled={isSessionActive || useRelayOnly} onChange={(event) => setEnableStun(event.target.checked)} /> Try direct internet</label>
-                        <label><input type="checkbox" checked={relayOnly} disabled={busy || isSessionActive} onChange={(event) => setRelayOnly(event.target.checked)} /> Always use the relay (internet)</label>
-                      </div>
-                      <fieldset disabled={busy || isSessionActive} className="vmax-form">
-                        <legend>Quality</legend>
-                        <div className="vmax-chip-row">
-                          <button type="button" className="vmax-secondary" onClick={applyAutomaticConfig}>Auto configure</button>
-                          {presets.map((preset) => (
-                            <button type="button" className="vmax-secondary" key={preset.id}
-                              aria-pressed={preset.id === activePresetId}
-                              title={preset.summary}
-                              onClick={() => applyPreset(preset.id)}>{preset.name}</button>
-                          ))}
+                      <p className="vmax-section-label">Quality</p>
+                      <fieldset disabled={busy || isSessionActive} className="vmax-group">
+                        <div className="vmax-row vmax-row-stack">
+                          <span><strong>Preset</strong><small>Applies resolution, frame rate and bitrate together</small></span>
+                          <div className="vmax-chip-row">
+                            <button type="button" className="vmax-secondary" onClick={applyAutomaticConfig}>Auto configure</button>
+                            {presets.map((preset) => (
+                              <button type="button" className="vmax-secondary" key={preset.id}
+                                aria-pressed={preset.id === activePresetId}
+                                title={preset.summary}
+                                onClick={() => applyPreset(preset.id)}>{preset.name}</button>
+                            ))}
+                          </div>
                         </div>
-                        <div className="vmax-chip-row">
-                          <label htmlFor="vmax-dashboard-framerate">Target FPS</label>
-                          <select id="vmax-dashboard-framerate" value={config.video.framerate} onChange={(event) => {
-                            const fps = STREAM_FRAMERATES.find((candidate) => String(candidate) === event.target.value);
-                            if (fps) updateVideo({ framerate: fps });
-                          }}>
-                            {STREAM_FRAMERATES.map((fps) => <option key={fps} value={fps}>{fps} FPS</option>)}
-                          </select>
-                          <button type="button" className="vmax-secondary" aria-pressed={config.network.protocol === "auto" || config.video.constantFps}
-                            disabled={config.network.protocol === "auto"}
-                            onClick={() => updateVideo({ constantFps: !config.video.constantFps })}>
-                            {config.network.protocol === "auto" ? "Constant FPS in Auto" : `Constant FPS ${config.video.constantFps ? "on" : "off"}`}
-                          </button>
+                        <div className="vmax-row">
+                          <span><strong><label htmlFor="vmax-dashboard-framerate">Target FPS</label></strong><small>{config.network.protocol === "auto" ? "Constant FPS is always on in Auto" : `Constant FPS is ${config.video.constantFps ? "on" : "off"}`}</small></span>
+                          <div className="vmax-chip-row">
+                            <select id="vmax-dashboard-framerate" value={config.video.framerate} onChange={(event) => {
+                              const fps = STREAM_FRAMERATES.find((candidate) => String(candidate) === event.target.value);
+                              if (fps) updateVideo({ framerate: fps });
+                            }}>
+                              {STREAM_FRAMERATES.map((fps) => <option key={fps} value={fps}>{fps} FPS</option>)}
+                            </select>
+                            {config.network.protocol !== "auto" && <button type="button" className="vmax-secondary" aria-pressed={config.video.constantFps}
+                              onClick={() => updateVideo({ constantFps: !config.video.constantFps })}>
+                              Constant FPS
+                            </button>}
+                          </div>
                         </div>
-                        <label htmlFor="vmax-dashboard-bitrate" className="vmax-inline">Bitrate <span>{config.video.bitrateMbps} Mbps</span></label>
-                        <input id="vmax-dashboard-bitrate" type="range" min={1} max={MAX_STREAM_BITRATE_MBPS} value={config.video.bitrateMbps} onChange={(event) => updateVideo({ bitrateMbps: Number(event.target.value) })} />
+                        <div className="vmax-row vmax-row-stack">
+                          <span className="vmax-inline"><strong><label htmlFor="vmax-dashboard-bitrate">Bitrate</label></strong><span className="tabular-nums">{config.video.bitrateMbps} Mbps</span></span>
+                          <input id="vmax-dashboard-bitrate" type="range" min={1} max={MAX_STREAM_BITRATE_MBPS} value={config.video.bitrateMbps} onChange={(event) => updateVideo({ bitrateMbps: Number(event.target.value) })} />
+                        </div>
                       </fieldset>
-                      <HostSetup disabled={isSessionActive || busy} />
-                      <button type="button" className="vmax-secondary" disabled={busy || isSessionActive} onClick={async () => {
-                        setUiError(null);
-                        setBusy(true);
-                        try { await invoke("restart_as_administrator"); }
-                        catch (error) { setUiError(String(error)); }
-                        finally { setBusy(false); }
-                      }}>Restart VmaX as administrator</button>
-                      <button type="button" className="vmax-secondary" disabled={busy || isSessionActive} onClick={() => void handleToggleRelay()}>{relayStatus.running ? "Stop local relay" : "Start local relay"}</button>
+                      <p className="vmax-section-label">Tools</p>
+                      <div className="vmax-chip-row">
+                        <HostSetup disabled={isSessionActive || busy} />
+                        <button type="button" className="vmax-secondary" disabled={busy || isSessionActive} onClick={async () => {
+                          setUiError(null);
+                          setBusy(true);
+                          try { await invoke("restart_as_administrator"); }
+                          catch (error) { setUiError(String(error)); }
+                          finally { setBusy(false); }
+                        }}>Restart as administrator</button>
+                        <button type="button" className="vmax-secondary" disabled={busy || isSessionActive} onClick={() => void handleToggleRelay()}>{relayStatus.running ? "Stop local relay" : "Start local relay"}</button>
+                      </div>
                     </>
                   )}
                   {relayListNote && joinTab === "discover" && <p className="vmax-status">{relayListNote}</p>}

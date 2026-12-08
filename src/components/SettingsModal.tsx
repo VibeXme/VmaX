@@ -330,6 +330,24 @@ export function SettingsModal({
     if (open && desktop) void invoke<boolean>("autostart_enabled").then(setAutostart).catch(() => {});
   }, [open, desktop]);
   const [activeTab, setActiveTab] = useState<SettingsTab>("video");
+  const [turnTesting, setTurnTesting] = useState(false);
+  const [turnTestResult, setTurnTestResult] = useState<string | null>(null);
+  async function testTurn() {
+    setTurnTesting(true);
+    setTurnTestResult(null);
+    try {
+      const ms = await invoke<number>("test_turn_relay", {
+        server: config.network.turnServer ?? "",
+        username: config.network.turnUsername ?? "",
+        password: config.network.turnPassword ?? "",
+      });
+      setTurnTestResult(`TURN allocated a UDP relay in ${ms} ms from this device.`);
+    } catch (error) {
+      setTurnTestResult(`TURN test failed. ${String(error)}`);
+    } finally {
+      setTurnTesting(false);
+    }
+  }
   const [audioOutputs, setAudioOutputs] = useState<{ id: string; name: string }[]>([]);
   const [graphicsCaps, setGraphicsCaps] = useState<{
     d3d11: boolean;
@@ -467,17 +485,17 @@ export function SettingsModal({
                     type="button"
                     onClick={() => setActiveTab(cat.id)}
                     aria-pressed={active}
-                    className={`flex min-w-0 items-center gap-2 rounded-xl min-h-[44px] px-2.5 py-2 text-left transition-colors cursor-pointer touch-manipulation ${
+                    className={`flex min-w-0 items-center gap-2.5 rounded-lg min-h-[38px] px-3 py-2 text-left transition-colors cursor-pointer touch-manipulation ${
                       active
                         ? "vmax-active-tab"
-                        : "text-zinc-200 border border-zinc-700 hover:bg-zinc-800"
+                        : "text-zinc-400 border border-transparent hover:bg-zinc-800 hover:text-zinc-200"
                     }`}
                   >
                     <Icon
-                      className={`h-4 w-4 shrink-0 ${active ? "text-white" : "text-zinc-500"}`}
+                      className={`h-4 w-4 shrink-0 ${active ? "text-[var(--vmax-accent)]" : "text-zinc-500"}`}
                     />
                     <div className="min-w-0">
-                      <p className="text-xs font-medium leading-tight">
+                      <p className="text-[13px] font-medium leading-tight">
                         {cat.label}
                       </p>
                     </div>
@@ -862,6 +880,13 @@ export function SettingsModal({
                         value={config.network.turnUsername ?? ""} onChange={(event) => onUpdateNetwork({ turnUsername: event.target.value })} />
                       <input className="min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-sm text-white" aria-label="TURN password" placeholder="Password" type="password" autoComplete="off"
                         value={config.network.turnPassword ?? ""} onChange={(event) => onUpdateNetwork({ turnPassword: event.target.value })} />
+                    </div>
+                    <div className="mt-3 flex flex-wrap items-center gap-3">
+                      <button type="button" onClick={testTurn} disabled={turnTesting || !(config.network.turnServer ?? "").trim()}
+                        className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white hover:bg-zinc-800 disabled:opacity-50">
+                        {turnTesting ? "Testing…" : "Test TURN"}
+                      </button>
+                      {turnTestResult && <p role="status" className="text-xs text-zinc-400">{turnTestResult}</p>}
                     </div>
                   </section>
 
