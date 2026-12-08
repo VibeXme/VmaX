@@ -12,6 +12,7 @@
  */
 import type {
   AudioSettings,
+  FramePacing,
   NetworkSettings,
   NvencSettings,
   StreamVideoSettings,
@@ -287,4 +288,58 @@ export function applyPresetToConfig(config: VmaXConfig, preset: SettingsPreset):
     },
     customization: { ...config.customization, statsOverlay: preset.statsOverlay },
   };
+}
+
+/**
+ * Encoder effort in one choice, like Parsec's quality setting.
+ *
+ * A mode only moves what trades picture detail for encode time. Frame pacing
+ * stays motion-first in all three, so no mode lowers the frame rate.
+ */
+export type PerformanceMode = "lowest_latency" | "balanced" | "best_quality";
+
+export const PERFORMANCE_MODES: readonly {
+  id: PerformanceMode;
+  label: string;
+  summary: string;
+  nvenc: Pick<NvencSettings, "preset" | "quarterPass" | "aqStrength">;
+}[] = [
+  {
+    id: "lowest_latency",
+    label: "Lowest latency",
+    summary: "Fastest encoder preset, single pass. Best for competitive play; the picture is a little softer.",
+    nvenc: { preset: 2, quarterPass: false, aqStrength: 0 },
+  },
+  {
+    id: "balanced",
+    label: "Balanced",
+    summary: "The default: good detail at a small encode cost.",
+    nvenc: { preset: 3, quarterPass: true, aqStrength: 8 },
+  },
+  {
+    id: "best_quality",
+    label: "Best quality",
+    summary: "Sharper picture for slower games. Needs a host GPU with encode time to spare.",
+    nvenc: { preset: 4, quarterPass: true, aqStrength: 10 },
+  },
+];
+
+/** The video settings a performance mode changes. */
+export function performanceModePatch(
+  video: StreamVideoSettings,
+  mode: PerformanceMode,
+): { framePacing: FramePacing; nvenc: NvencSettings } {
+  const chosen = PERFORMANCE_MODES.find((entry) => entry.id === mode) ?? PERFORMANCE_MODES[1];
+  return { framePacing: "motion", nvenc: { ...video.nvenc, ...chosen.nvenc } };
+}
+
+/** The mode the live settings match exactly, or null once the user has tuned them. */
+export function performanceModeOf(video: StreamVideoSettings): PerformanceMode | null {
+  return (
+    PERFORMANCE_MODES.find((entry) =>
+      (Object.keys(entry.nvenc) as (keyof typeof entry.nvenc)[]).every(
+        (key) => video.nvenc[key] === entry.nvenc[key],
+      ),
+    )?.id ?? null
+  );
 }

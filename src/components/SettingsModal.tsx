@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   ChevronDown,
   Cpu,
+  Eye,
   Gamepad2,
   LayoutGrid,
   Monitor,
@@ -29,9 +30,9 @@ import type {
 } from "../types";
 import { SpeedometerSvg } from "./BitrateGauge";
 import { MAX_STREAM_BITRATE_MBPS, STREAM_FRAMERATES } from "../config/defaults";
-import type { SettingsPreset } from "../config/presets";
+import { PERFORMANCE_MODES, performanceModeOf, performanceModePatch, type SettingsPreset } from "../config/presets";
 
-type SettingsTab = "general" | "video" | "network_audio" | "customization" | "connections" | "advanced" | "controller";
+type SettingsTab = "general" | "video" | "client" | "network_audio" | "customization" | "connections" | "advanced" | "controller";
 
 interface SettingsModalProps {
   initialTab: SettingsTab;
@@ -72,8 +73,13 @@ const CATEGORIES: readonly {
   { id: "general", label: "General", icon: Settings },
   {
     id: "video",
-    label: "Streaming",
+    label: "Host",
     icon: Monitor,
+  },
+  {
+    id: "client",
+    label: "Client",
+    icon: Eye,
   },
   {
     id: "network_audio",
@@ -565,6 +571,30 @@ export function SettingsModal({
                     </p>
                   )}
                 </section>
+                <section className="vmax-preset-panel" aria-label="Performance mode">
+                  <p className="text-sm font-semibold text-white">Performance mode</p>
+                  <p className="text-xs text-zinc-500">
+                    How hard the host GPU works on each frame. No mode lowers the frame rate.
+                  </p>
+                  <div className="vmax-chip-row vmax-preset-row mt-3">
+                    {PERFORMANCE_MODES.map((mode) => (
+                      <span key={mode.id} className="vmax-preset-chip">
+                        <button
+                          type="button"
+                          aria-pressed={performanceModeOf(config.video) === mode.id}
+                          title={mode.summary}
+                          onClick={() => onUpdateVideo(performanceModePatch(config.video, mode.id))}
+                        >
+                          {mode.label}
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                  <p className="vmax-status mt-3" role="status">
+                    {PERFORMANCE_MODES.find((mode) => mode.id === performanceModeOf(config.video))?.summary
+                      ?? "Custom encoder settings. Pick a mode to reset them."}
+                  </p>
+                </section>
                 <div className="space-y-3.5">
                   {desktop ? (
                     <SettingRow title="Start minimized to tray on boot" hint="Keep VmaX available from the Windows or desktop tray.">
@@ -587,7 +617,7 @@ export function SettingsModal({
               <>
                 <div className="flex items-center gap-2 text-xs font-medium uppercase tracking-widest text-zinc-500">
                   <Monitor className="h-3.5 w-3.5 text-zinc-400" />
-                  <span>Video &amp; Display</span>
+                  <span>Host · what this PC streams</span>
                 </div>
 
                 <div className="space-y-3.5">
@@ -744,6 +774,52 @@ export function SettingsModal({
               </>
             )}
 
+            {activeTab === "client" && (
+              <>
+                <div className="flex items-center gap-2 text-xs font-medium uppercase tracking-widest text-zinc-500">
+                  <Eye className="h-3.5 w-3.5 text-zinc-400" />
+                  <span>Client · how this PC shows a stream</span>
+                </div>
+                <div className="space-y-3.5">
+                <SettingRow
+                  title="Graphics backend"
+                  hint={graphicsCaps?.note ?? "Detecting graphics backend…"}
+                >
+                  <span className="text-sm text-zinc-200">{graphicsCaps?.effective ?? "—"}</span>
+                </SettingRow>
+                <SettingRow title="Viewer sharpening" hint="Contrast-adaptive sharpening for the WebCodecs viewer. 0% disables the filter.">
+                  <div className="flex items-center gap-2 text-xs text-white">
+                    <input type="range" aria-label="Viewer sharpening" min={0} max={100} step={5}
+                      value={config.video.viewerSharpness} className="w-24 accent-white"
+                      onChange={(event) => onUpdateVideo({ viewerSharpness: Number(event.target.value) })} />
+                    <span className="min-w-11 tabular-nums">{config.video.viewerSharpness}%</span>
+                  </div>
+                </SettingRow>
+                <SettingRow title="Packet recovery window" hint="Allow extra time for late packets and short send bursts on the next connection. Complete frames play immediately.">
+                  <div className="flex items-center gap-2 text-xs text-white">
+                    <input type="range" aria-label="Packet recovery window" min={8} max={80} step={1}
+                      value={config.network.packetWindowMs} className="w-24 accent-white"
+                      onChange={(event) => onUpdateNetwork({ packetWindowMs: Number(event.target.value) })} />
+                    <span className="min-w-11 tabular-nums">{config.network.packetWindowMs} ms</span>
+                  </div>
+                </SettingRow>
+                <SettingRow
+                  title="Stats Overlay"
+                  hint="Show live ping, bitrate, packet loss, and hardware telemetry during active streams"
+                >
+                  <ToggleSwitch
+                    checked={config.customization.statsOverlay}
+                    onToggle={() =>
+                      onUpdateCustomization({
+                        statsOverlay: !config.customization.statsOverlay,
+                      })
+                    }
+                    ariaLabel="Toggle stats overlay"
+                  />
+                </SettingRow>
+                </div>
+              </>
+            )}
             {activeTab === "network_audio" && (
               <>
                 <div className="flex items-center gap-2 text-xs font-medium uppercase tracking-widest text-zinc-500">
@@ -947,12 +1023,6 @@ export function SettingsModal({
                   </select>
                 </SettingRow>
                 <SettingRow
-                  title="Graphics backend"
-                  hint={graphicsCaps?.note ?? "Detecting graphics backend…"}
-                >
-                  <span className="text-sm text-zinc-200">{graphicsCaps?.effective ?? "—"}</span>
-                </SettingRow>
-                <SettingRow
                   title="Sharpness"
                   hint="Hardware sharpening on the scaling pass. 0 is off; 40-60 restores detail lost to downscaling."
                 >
@@ -1011,22 +1081,6 @@ export function SettingsModal({
                     onChangeValue={(value) => onUpdateVideo({ unlimitedBitrate: value === "fixed" })}
                   />
                 </SettingRow>
-                <SettingRow title="Viewer sharpening" hint="Contrast-adaptive sharpening for the WebCodecs viewer. 0% disables the filter.">
-                  <div className="flex items-center gap-2 text-xs text-white">
-                    <input type="range" aria-label="Viewer sharpening" min={0} max={100} step={5}
-                      value={config.video.viewerSharpness} className="w-24 accent-white"
-                      onChange={(event) => onUpdateVideo({ viewerSharpness: Number(event.target.value) })} />
-                    <span className="min-w-11 tabular-nums">{config.video.viewerSharpness}%</span>
-                  </div>
-                </SettingRow>
-                <SettingRow title="Packet recovery window" hint="Allow extra time for late packets and short send bursts on the next connection. Complete frames play immediately.">
-                  <div className="flex items-center gap-2 text-xs text-white">
-                    <input type="range" aria-label="Packet recovery window" min={8} max={80} step={1}
-                      value={config.network.packetWindowMs} className="w-24 accent-white"
-                      onChange={(event) => onUpdateNetwork({ packetWindowMs: Number(event.target.value) })} />
-                    <span className="min-w-11 tabular-nums">{config.network.packetWindowMs} ms</span>
-                  </div>
-                </SettingRow>
                 {config.video.encoder === "hardware" && (
                   <NvencControls settings={config.video.nvenc} onChange={(nvenc) => onUpdateVideo({ nvenc })} />
                 )}
@@ -1052,20 +1106,6 @@ export function SettingsModal({
                       ))}
                     </div>
                   </fieldset>
-                  <SettingRow
-                    title="Stats Overlay"
-                    hint="Show live ping, bitrate, packet loss, and hardware telemetry during active streams"
-                  >
-                    <ToggleSwitch
-                      checked={config.customization.statsOverlay}
-                      onToggle={() =>
-                        onUpdateCustomization({
-                          statsOverlay: !config.customization.statsOverlay,
-                        })
-                      }
-                      ariaLabel="Toggle stats overlay"
-                    />
-                  </SettingRow>
                 </div>
               </>
             )}

@@ -22,7 +22,7 @@ const OPUS_SAMPLE_RATE: SampleRate = SampleRate::Hz48000;
 const OPUS_FRAME_SIZE: usize = 960; // 20 ms @ 48 kHz
 const OPUS_CHANNELS: usize = 2;
 const OPUS_BITRATE_BPS: i32 = 128_000; // 128 kbps stereo
-const PLAYBACK_PREFILL_MS: usize = 30;
+const PLAYBACK_PREFILL_MS: usize = 20;
 const PLAYBACK_MAX_BUFFER_MS: usize = 95;
 
 /// Opus audio packet flags

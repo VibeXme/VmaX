@@ -723,6 +723,7 @@ async fn spawn_host_capture_thread(
     let thread = std::thread::Builder::new()
         .name("vmax-host-encoder".to_string())
         .spawn(move || {
+            crate::transport::raise_thread_priority();
             struct ComMfGuard {
                 com: bool,
                 mf: bool,

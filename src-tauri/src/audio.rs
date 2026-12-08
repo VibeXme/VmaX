@@ -16,7 +16,7 @@ const RNNOISE_FRAME_LEN: usize = DenoiseState::FRAME_SIZE; // 480 samples (10 ms
 /// 16-bit PCM halves wire bandwidth vs f32 (zero C deps) while staying under 1200B MTU
 const PACKET_FRAME_COUNT_MONO: usize = 480; // 10 ms mono i16 = 960 B + 16B hdr = 976 B
 const PACKET_FRAME_COUNT_STEREO: usize = 240; // 5 ms stereo i16 = 960 B + 16B hdr = 976 B
-const PLAYBACK_PREFILL_MS: usize = 30;
+const PLAYBACK_PREFILL_MS: usize = 20;
 const PLAYBACK_MAX_BUFFER_MS: usize = 95;
 
 struct PlaybackBuffer {

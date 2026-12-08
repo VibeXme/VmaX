@@ -318,6 +318,7 @@ impl PacedSender {
         let join = thread::Builder::new()
             .name("vmax-datagram-pacer".to_string())
             .spawn(move || {
+                raise_thread_priority();
                 pacing_loop(
                     conn,
                     worker_pending,
@@ -762,5 +763,16 @@ mod tests {
         let start = Instant::now();
         spin_sleep_until(start + Duration::from_micros(400));
         assert!(start.elapsed() >= Duration::from_micros(350));
+    }
+}
+
+/// Keeps latency-critical host threads from being starved by the game under GPU/CPU load.
+pub(crate) fn raise_thread_priority() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
 }
