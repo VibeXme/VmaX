@@ -22,6 +22,8 @@ pub enum ChannelId {
     /// Fixed-size delay-gradient / NACK report (see `congestion::FeedbackPacket`).
     Feedback = 0x05,
     Haptics = 0x06,
+    /// Client request to resend lost video shards (see [`VideoNack`]).
+    Nack = 0x07,
 }
 
 impl TryFrom<u8> for ChannelId {
@@ -35,6 +37,7 @@ impl TryFrom<u8> for ChannelId {
             0x04 => Ok(Self::Control),
             0x05 => Ok(Self::Feedback),
             0x06 => Ok(Self::Haptics),
+            0x07 => Ok(Self::Nack),
             other => Err(ProtocolError::UnknownChannel(other)),
         }
     }
@@ -84,6 +87,48 @@ pub mod video_flags {
     pub const PARITY: u8 = 1 << 1;
     pub const END_OF_FRAME: u8 = 1 << 2;
     pub const WEIGHTED_PARITY: u8 = 1 << 3;
+    /// A resent copy. The receiver must not use it as a delay sample: its
+    /// send time is not the one the host recorded for that shard.
+    pub const RETRANSMIT: u8 = 1 << 4;
+}
+
+/// Most shard indices one NACK datagram carries.
+pub const MAX_NACK_CHUNKS: usize = 255;
+
+/// Request to resend video data shards of one frame. An empty `chunks` list
+/// asks for every data shard: the client saw no packet of that frame at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoNack {
+    pub frame_id: u64,
+    pub chunks: Vec<u16>,
+}
+
+impl VideoNack {
+    pub fn encode_datagram(&self) -> Bytes {
+        let chunks = &self.chunks[..self.chunks.len().min(MAX_NACK_CHUNKS)];
+        let mut out = BytesMut::with_capacity(10 + chunks.len() * 2);
+        out.put_u8(ChannelId::Nack as u8);
+        out.put_u64(self.frame_id);
+        out.put_u8(chunks.len() as u8);
+        for &chunk in chunks {
+            out.put_u16(chunk);
+        }
+        out.freeze()
+    }
+
+    pub fn decode_datagram(buf: &[u8]) -> Option<Self> {
+        if buf.len() < 10 || buf[0] != ChannelId::Nack as u8 {
+            return None;
+        }
+        let frame_id = u64::from_be_bytes(buf[1..9].try_into().ok()?);
+        let count = usize::from(buf[9]);
+        let body = buf.get(10..10 + count * 2)?;
+        let chunks = body
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        Some(Self { frame_id, chunks })
+    }
 }
 
 pub mod audio_flags {
@@ -949,6 +994,8 @@ struct FrameAssembly {
     parity_chunks: BTreeMap<usize, [Option<Bytes>; 2]>,
     fec_recovered_shards: u32,
     created_at: Instant,
+    nacked_at: Option<Instant>,
+    nacks: u8,
 }
 
 impl FrameAssembly {
@@ -966,6 +1013,8 @@ impl FrameAssembly {
             parity_chunks: BTreeMap::new(),
             fec_recovered_shards: 0,
             created_at: Instant::now(),
+            nacked_at: None,
+            nacks: 0,
         }
     }
 
@@ -1106,7 +1155,20 @@ pub struct VideoReassembler {
     max_in_flight: usize,
     expected_shards: u64,
     missing_shards: u64,
+    /// Retransmit mode: deliver frames in order, holding a complete frame
+    /// while an earlier one waits for resent shards.
+    retransmit: bool,
+    newest_seen: Option<u64>,
+    /// Frames with no packet seen yet: when we last asked, and how often.
+    missing_whole: BTreeMap<u64, (Instant, u8)>,
+    /// Frames already reported as dropped by `evict_expired`.
+    evicted: std::collections::BTreeSet<u64>,
 }
+
+/// NACK attempts per frame before it is left to expire.
+const MAX_NACKS: u8 = 2;
+/// Whole-frame gaps tracked for NACKs.
+const MAX_MISSING_WHOLE: u64 = 8;
 
 impl VideoReassembler {
     pub fn new(max_jitter_window: Duration) -> Self {
@@ -1118,7 +1180,17 @@ impl VideoReassembler {
             max_in_flight: 8,
             expected_shards: 0,
             missing_shards: 0,
+            retransmit: false,
+            newest_seen: None,
+            missing_whole: BTreeMap::new(),
+            evicted: std::collections::BTreeSet::new(),
         }
+    }
+
+    /// Turns on in-order delivery with NACK-driven repair. Only enable when
+    /// lost shards can be resent; otherwise a loss only waits out the window.
+    pub fn enable_retransmit(&mut self) {
+        self.retransmit = true;
     }
 
     // Count data shards when an observed frame completes or expires. Recovered
@@ -1153,6 +1225,8 @@ impl VideoReassembler {
         }
 
         let dropped_from_sweep = self.evict_expired();
+        self.newest_seen = Some(self.newest_seen.map_or(header.frame_id, |n| n.max(header.frame_id)));
+        self.missing_whole.remove(&header.frame_id);
 
         let entry = self
             .in_flight
@@ -1167,6 +1241,28 @@ impl VideoReassembler {
             return Err(ProtocolError::InvalidChunkLayout);
         }
         entry.insert_packet(&header, payload);
+
+        if self.retransmit && entry.is_complete() {
+            let mut dropped = dropped_from_sweep;
+            if header.is_keyframe() {
+                // A keyframe needs no earlier frame: stop waiting for repairs.
+                let older: Vec<u64> = self.in_flight.range(..header.frame_id).map(|(id, _)| *id).collect();
+                dropped += older.iter().filter(|id| !self.evicted.contains(id)).count() as u32;
+                for id in older {
+                    self.retire_frame(id);
+                }
+                self.last_completed_frame = Some(header.frame_id.saturating_sub(1));
+                self.missing_whole.retain(|&id, _| id > header.frame_id);
+            }
+            return Ok(match self.take_ready() {
+                Some(ReassembleOutcome::Completed { frame, dropped_frames }) => ReassembleOutcome::Completed {
+                    frame,
+                    dropped_frames: dropped_frames + dropped,
+                },
+                _ if dropped > 0 => ReassembleOutcome::DroppedNeedKeyframe { dropped_frames: dropped },
+                _ => ReassembleOutcome::Incomplete,
+            });
+        }
 
         if entry.is_complete() {
             let Some(completed) = self.retire_frame(header.frame_id) else {
@@ -1214,16 +1310,195 @@ impl VideoReassembler {
             .map(|(id, _)| *id)
             .collect();
         let mut dropped = expired.len() as u32;
-        for id in expired {
-            self.retire_frame(id);
+        let mut retired = expired;
+        while self.in_flight.len() > self.max_in_flight + retired.len() {
+            let Some(oldest_id) = self.in_flight.keys().find(|id| !retired.contains(id)).copied() else {
+                break;
+            };
+            retired.push(oldest_id);
+            dropped += 1;
         }
-
-        while self.in_flight.len() > self.max_in_flight {
-            if let Some(oldest_id) = self.in_flight.keys().next().copied() {
-                self.retire_frame(oldest_id);
-                dropped += 1;
+        for id in retired {
+            // A held complete frame is not lost: `take_ready` releases it.
+            if self.retransmit && self.in_flight.get(&id).is_some_and(FrameAssembly::is_complete) {
+                dropped -= 1;
+                continue;
+            }
+            self.retire_frame(id);
+            if self.retransmit {
+                self.evicted.insert(id);
             }
         }
         dropped
+    }
+
+    /// Next frame that may go to the decoder in retransmit mode.
+    ///
+    /// The oldest frame leaves once it is complete and follows the last
+    /// delivered one, or once its wait for a missing predecessor has used up
+    /// the jitter window. Call until it returns `None`.
+    pub fn take_ready(&mut self) -> Option<ReassembleOutcome> {
+        if !self.retransmit {
+            return None;
+        }
+        let (&id, head) = self.in_flight.iter().next()?;
+        if !head.is_complete() {
+            return None;
+        }
+        let contiguous = head.is_keyframe
+            || self.last_completed_frame.is_none_or(|last| id <= last.wrapping_add(1));
+        if !contiguous && head.created_at.elapsed() <= self.max_jitter_window {
+            return None;
+        }
+        let first_skipped = self.last_completed_frame.map_or(id, |last| last + 1);
+        let dropped_frames = (first_skipped..id).filter(|skipped| !self.evicted.contains(skipped)).count() as u32;
+        let frame = self.retire_frame(id)?;
+        self.last_completed_frame = Some(id);
+        self.evicted.retain(|&evicted| evicted > id);
+        self.missing_whole.retain(|&missing, _| missing > id);
+        Some(ReassembleOutcome::Completed {
+            frame: frame.assemble(id),
+            dropped_frames,
+        })
+    }
+
+    /// Shards worth asking the host to resend, at most once per `retry_after`.
+    ///
+    /// A frame is only asked for once a packet of a later frame arrived, so
+    /// the host has finished sending it and FEC has had its chance.
+    pub fn nack_requests(&mut self, now: Instant, retry_after: Duration) -> Vec<VideoNack> {
+        let mut out = Vec::new();
+        if !self.retransmit {
+            return out;
+        }
+        let Some(newest) = self.newest_seen else {
+            return out;
+        };
+        let due = |at: Option<Instant>, count: u8| {
+            count < MAX_NACKS && at.is_none_or(|at| now.saturating_duration_since(at) >= retry_after)
+        };
+        for (&id, frame) in self.in_flight.range_mut(..newest) {
+            if frame.is_complete() || !due(frame.nacked_at, frame.nacks) {
+                continue;
+            }
+            frame.nacked_at = Some(now);
+            frame.nacks += 1;
+            let chunks = frame
+                .data_chunks
+                .iter()
+                .enumerate()
+                .filter(|(_, chunk)| chunk.is_none())
+                .map(|(index, _)| index as u16)
+                .take(MAX_NACK_CHUNKS)
+                .collect();
+            out.push(VideoNack { frame_id: id, chunks });
+        }
+        if let Some(last) = self.last_completed_frame {
+            let first = (last + 1).max(newest.saturating_sub(MAX_MISSING_WHOLE));
+            for id in first..newest {
+                if self.in_flight.contains_key(&id) || self.evicted.contains(&id) {
+                    continue;
+                }
+                let (at, count) = self.missing_whole.entry(id).or_insert((now, 0));
+                if *count > 0 && !due(Some(*at), *count) || *count >= MAX_NACKS {
+                    continue;
+                }
+                *at = now;
+                *count += 1;
+                out.push(VideoNack { frame_id: id, chunks: Vec::new() });
+            }
+            self.missing_whole.retain(|&id, _| id >= first);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod retransmit_tests {
+    use super::*;
+
+    fn frame(id: u32, keyframe: bool) -> Vec<Bytes> {
+        // 1500 bytes at a 1200-byte datagram and no FEC: two data shards.
+        packetize_video_frame(id, u64::from(id), keyframe, &[id as u8; 1_500], 1_200, 0).unwrap()
+    }
+
+    fn reassembler(window_ms: u64) -> VideoReassembler {
+        let mut r = VideoReassembler::new(Duration::from_millis(window_ms));
+        r.enable_retransmit();
+        let _ = r.push_datagram(&frame(1, true)[0]);
+        let _ = r.push_datagram(&frame(1, true)[1]);
+        r
+    }
+
+    fn completed(outcome: Option<ReassembleOutcome>) -> (u32, u32) {
+        match outcome {
+            Some(ReassembleOutcome::Completed { frame, dropped_frames }) => (frame.frame_id, dropped_frames),
+            other => panic!("expected a completed frame, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nack_round_trips() {
+        let nack = VideoNack { frame_id: 7, chunks: vec![0, 3, 9] };
+        assert_eq!(VideoNack::decode_datagram(&nack.encode_datagram()), Some(nack));
+        assert_eq!(VideoNack::decode_datagram(&[ChannelId::Nack as u8, 0, 0]), None);
+    }
+
+    #[test]
+    fn a_lost_shard_is_requested_and_later_frames_wait_for_it() {
+        let mut r = reassembler(100);
+        let (two, three) = (frame(2, false), frame(3, false));
+        let _ = r.push_datagram(&two[0]); // two[1] is lost
+        let _ = r.push_datagram(&three[0]);
+        assert!(matches!(r.push_datagram(&three[1]).unwrap(), ReassembleOutcome::Incomplete));
+        assert_eq!(
+            r.nack_requests(Instant::now(), Duration::from_secs(1)),
+            vec![VideoNack { frame_id: 2, chunks: vec![1] }]
+        );
+        // Asked once per retry interval.
+        assert!(r.nack_requests(Instant::now(), Duration::from_secs(1)).is_empty());
+        let mut resent = BytesMut::from(&two[1][..]);
+        resent[1] |= video_flags::RETRANSMIT;
+        let outcome = r.push_datagram(&resent).unwrap();
+        assert_eq!(completed(Some(outcome)), (2, 0));
+        assert_eq!(completed(r.take_ready()), (3, 0));
+        assert!(r.take_ready().is_none());
+    }
+
+    #[test]
+    fn a_wholly_lost_frame_is_requested_then_skipped_after_the_window() {
+        let mut r = reassembler(5);
+        for packet in frame(3, false) {
+            let _ = r.push_datagram(&packet);
+        }
+        assert_eq!(
+            r.nack_requests(Instant::now(), Duration::from_secs(1)),
+            vec![VideoNack { frame_id: 2, chunks: vec![] }]
+        );
+        assert!(r.take_ready().is_none());
+        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(completed(r.take_ready()), (3, 1));
+    }
+
+    #[test]
+    fn a_keyframe_stops_waiting_for_repairs() {
+        let mut r = reassembler(1_000);
+        let _ = r.push_datagram(&frame(2, false)[0]);
+        let key = frame(3, true);
+        let _ = r.push_datagram(&key[0]);
+        let outcome = r.push_datagram(&key[1]).unwrap();
+        assert_eq!(completed(Some(outcome)), (3, 1));
+    }
+
+    #[test]
+    fn without_retransmit_frames_are_delivered_as_before() {
+        let mut r = VideoReassembler::new(Duration::from_millis(100));
+        let _ = r.push_datagram(&frame(1, true)[0]);
+        let _ = r.push_datagram(&frame(1, true)[1]);
+        let _ = r.push_datagram(&frame(2, false)[0]);
+        let three = frame(3, false);
+        let _ = r.push_datagram(&three[0]);
+        assert_eq!(completed(Some(r.push_datagram(&three[1]).unwrap())), (3, 1));
+        assert!(r.nack_requests(Instant::now(), Duration::ZERO).is_empty());
     }
 }

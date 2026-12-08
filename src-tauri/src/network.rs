@@ -2135,6 +2135,7 @@ fn handle_inbound_media_datagram(
     ctrl_tx: &mpsc::Sender<ControlMessage>,
     mut feedback: Option<&mut crate::congestion::FeedbackBuilder>,
     feedback_sink: Option<&mpsc::UnboundedSender<crate::congestion::FeedbackPacket>>,
+    nack_sink: Option<&mpsc::UnboundedSender<crate::protocol::VideoNack>>,
     accept_rumble: bool,
 ) {
     if dgram.is_empty() {
@@ -2159,6 +2160,7 @@ fn handle_inbound_media_datagram(
         && let Some(builder) = feedback.as_deref_mut()
         && let Ok((header, _)) = crate::protocol::VideoChunkHeader::decode(dgram)
         && header.flags & crate::protocol::video_flags::WEIGHTED_PARITY == 0
+        && header.flags & crate::protocol::video_flags::RETRANSMIT == 0
     {
         builder.on_video_datagram(
             header.frame_id as u32,
@@ -2171,53 +2173,11 @@ fn handle_inbound_media_datagram(
     }
 
     match ChannelId::try_from(dgram[0]) {
-        Ok(ChannelId::Video) => match reassembler.push_datagram(dgram) {
-            Ok(ReassembleOutcome::Completed {
-                frame,
-                dropped_frames,
-            }) => {
-                counters
-                    .video_frames_dropped
-                    .fetch_add(u64::from(dropped_frames), Ordering::Relaxed);
-                counters.video_frames_rx.fetch_add(1, Ordering::Relaxed);
-                if frame.fec_recovered_shards > 0 {
-                    counters
-                        .fec_recovered_shards
-                        .fetch_add(frame.fec_recovered_shards as u64, Ordering::Relaxed);
-                }
-                if let Some(builder) = feedback.as_deref_mut() {
-                    builder.note_completed_video(frame.frame_id, frame.is_keyframe);
-                    if !frame.is_keyframe && dropped_frames > 0 {
-                        builder.note_rfi();
-                    }
-                }
-                let keyframe = frame.is_keyframe;
-                if keyframe {
-                    sync.waiting_for_keyframe = false;
-                }
-                let overflow = queue_received_video(latest_video, event_tx, frame);
-                if overflow {
-                    counters.video_frames_dropped.fetch_add(1, Ordering::Relaxed);
-                }
-                if !keyframe && (overflow || dropped_frames > 0) {
-                    sync.lost_reference(ctrl_tx);
-                }
-            }
-            Ok(ReassembleOutcome::DroppedNeedKeyframe { dropped_frames }) => {
-                counters
-                    .video_frames_dropped
-                    .fetch_add(dropped_frames as u64, Ordering::Relaxed);
-                if let Some(builder) = feedback.as_deref_mut() {
-                    builder.note_rfi();
-                }
-                sync.lost_reference(ctrl_tx);
-            }
-            Ok(ReassembleOutcome::Incomplete) => {}
-            Err(e) => {
-                debug!(error = %e, "malformed video datagram ignored");
-                sync.lost_reference(ctrl_tx);
-            }
-        },
+        Ok(ChannelId::Video) => {
+            let outcome = reassembler.push_datagram(dgram);
+            handle_video_outcome(outcome, latest_video, sync, counters, event_tx, ctrl_tx, feedback.as_deref_mut());
+            drain_held_video(reassembler, latest_video, sync, counters, event_tx, ctrl_tx, feedback);
+        }
         Ok(ChannelId::Audio) => match AudioPacket::decode(dgram) {
             Ok(pkt) => {
                 counters.audio_packets_rx.fetch_add(1, Ordering::Relaxed);
@@ -2245,7 +2205,143 @@ fn handle_inbound_media_datagram(
                 let _ = event_tx.send(NetworkEvent::RumbleReceived(rumble));
             }
         }
+        Ok(ChannelId::Nack) => {
+            if let (Some(sink), Some(nack)) = (nack_sink, crate::protocol::VideoNack::decode_datagram(dgram)) {
+                let _ = sink.send(nack);
+            }
+        }
         Ok(ChannelId::Haptics | ChannelId::Control) | Err(_) => {}
+    }
+}
+
+/// Older shards cannot arrive in time to be decoded, so they are not kept.
+const RETRANSMIT_CACHE_AGE: Duration = Duration::from_millis(250);
+const RETRANSMIT_CACHE_FRAMES: usize = 32;
+/// Largest whole-frame resend; bigger lost frames recover through refresh.
+const MAX_WHOLE_FRAME_RESEND: usize = 128;
+
+/// Recently sent video data shards, indexed by chunk, so a NACK can be answered.
+#[derive(Default)]
+struct RetransmitCache {
+    frames: std::collections::VecDeque<(u64, Instant, Vec<Bytes>)>,
+}
+
+impl RetransmitCache {
+    fn store(&mut self, frame_id: u64, data: Vec<Bytes>, now: Instant) {
+        while self.frames.len() >= RETRANSMIT_CACHE_FRAMES
+            || self.frames.front().is_some_and(|(_, at, _)| now.saturating_duration_since(*at) > RETRANSMIT_CACHE_AGE)
+        {
+            self.frames.pop_front();
+        }
+        self.frames.push_back((frame_id, now, data));
+    }
+
+    /// Copies of the requested shards, flagged as retransmits.
+    fn resend(&self, nack: &crate::protocol::VideoNack, now: Instant) -> Vec<Bytes> {
+        let Some((_, _, data)) = self.frames.iter().find(|(id, at, _)| {
+            *id == nack.frame_id && now.saturating_duration_since(*at) <= RETRANSMIT_CACHE_AGE
+        }) else {
+            return Vec::new();
+        };
+        let wanted: Vec<&Bytes> = if nack.chunks.is_empty() {
+            if data.len() > MAX_WHOLE_FRAME_RESEND {
+                return Vec::new();
+            }
+            data.iter().collect()
+        } else {
+            nack.chunks.iter().filter_map(|&index| data.get(usize::from(index))).collect()
+        };
+        wanted
+            .into_iter()
+            .filter(|datagram| datagram.len() > 1)
+            .map(|datagram| {
+                let mut copy = BytesMut::from(&datagram[..]);
+                copy[1] |= crate::protocol::video_flags::RETRANSMIT;
+                copy.freeze()
+            })
+            .collect()
+    }
+}
+
+/// Asks the host to resend shards the reassembler is still missing. One
+/// round trip plus a margin passes before the same frame is asked again.
+fn send_video_nacks(conn: &quinn::Connection, reassembler: &mut VideoReassembler, now: Instant, rtt: Duration) {
+    let retry_after = rtt + rtt / 4 + Duration::from_millis(4);
+    for nack in reassembler.nack_requests(now, retry_after) {
+        let _ = conn.send_datagram(nack.encode_datagram());
+    }
+}
+
+/// Frames the reassembler held back for in-order delivery and can now release.
+fn drain_held_video(
+    reassembler: &mut VideoReassembler,
+    latest_video: &LatestVideo,
+    sync: &mut VideoSyncRequest,
+    counters: &SessionCounters,
+    event_tx: &mpsc::UnboundedSender<NetworkEvent>,
+    ctrl_tx: &mpsc::Sender<ControlMessage>,
+    mut feedback: Option<&mut crate::congestion::FeedbackBuilder>,
+) {
+    while let Some(outcome) = reassembler.take_ready() {
+        handle_video_outcome(Ok(outcome), latest_video, sync, counters, event_tx, ctrl_tx, feedback.as_deref_mut());
+    }
+}
+
+fn handle_video_outcome(
+    outcome: Result<ReassembleOutcome, crate::protocol::ProtocolError>,
+    latest_video: &LatestVideo,
+    sync: &mut VideoSyncRequest,
+    counters: &SessionCounters,
+    event_tx: &mpsc::UnboundedSender<NetworkEvent>,
+    ctrl_tx: &mpsc::Sender<ControlMessage>,
+    mut feedback: Option<&mut crate::congestion::FeedbackBuilder>,
+) {
+    match outcome {
+        Ok(ReassembleOutcome::Completed {
+            frame,
+            dropped_frames,
+        }) => {
+            counters
+                .video_frames_dropped
+                .fetch_add(u64::from(dropped_frames), Ordering::Relaxed);
+            counters.video_frames_rx.fetch_add(1, Ordering::Relaxed);
+            if frame.fec_recovered_shards > 0 {
+                counters
+                    .fec_recovered_shards
+                    .fetch_add(frame.fec_recovered_shards as u64, Ordering::Relaxed);
+            }
+            if let Some(builder) = feedback.as_deref_mut() {
+                builder.note_completed_video(frame.frame_id, frame.is_keyframe);
+                if !frame.is_keyframe && dropped_frames > 0 {
+                    builder.note_rfi();
+                }
+            }
+            let keyframe = frame.is_keyframe;
+            if keyframe {
+                sync.waiting_for_keyframe = false;
+            }
+            let overflow = queue_received_video(latest_video, event_tx, frame);
+            if overflow {
+                counters.video_frames_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            if !keyframe && (overflow || dropped_frames > 0) {
+                sync.lost_reference(ctrl_tx);
+            }
+        }
+        Ok(ReassembleOutcome::DroppedNeedKeyframe { dropped_frames }) => {
+            counters
+                .video_frames_dropped
+                .fetch_add(dropped_frames as u64, Ordering::Relaxed);
+            if let Some(builder) = feedback.as_deref_mut() {
+                builder.note_rfi();
+            }
+            sync.lost_reference(ctrl_tx);
+        }
+        Ok(ReassembleOutcome::Incomplete) => {}
+        Err(e) => {
+            debug!(error = %e, "malformed video datagram ignored");
+            sync.lost_reference(ctrl_tx);
+        }
     }
 }
 
@@ -2444,11 +2540,13 @@ async fn run_quic_multiplex_loop(
 
     let (feedback_tx, mut feedback_rx) =
         mpsc::unbounded_channel::<crate::congestion::FeedbackPacket>();
+    let (nack_tx, mut nack_rx) = mpsc::unbounded_channel::<crate::protocol::VideoNack>();
     let dgram_conn = conn.clone();
     let dgram_events = event_tx.clone();
     let dgram_counters = Arc::clone(&counters);
     let dgram_ctrl_tx = internal_ctrl_tx.clone();
     let dgram_feedback_tx = feedback_tx.clone();
+    let dgram_nack_tx = nack_tx;
     // A WebSocket relay can batch datagrams during short scheduler or TCP
     // stalls even on a low-RTT route. Give relayed frames enough time to
     // reassemble without delaying delivery of complete frames.
@@ -2460,6 +2558,9 @@ async fn run_quic_multiplex_loop(
     let dgram_task = tokio::spawn(async move {
         let latest_video = LatestVideo::default();
         let mut reassembler = VideoReassembler::new(jitter_window);
+        // Parsec-style repair: lost shards are resent by the host and later
+        // frames wait (within the jitter window) instead of decoding on a hole.
+        reassembler.enable_retransmit();
         let mut rtt = dgram_conn.rtt();
         let mut variation = Duration::ZERO;
         let (delta, keyframe) = video_reassembly_windows(jitter_window, rtt, variation);
@@ -2501,8 +2602,10 @@ async fn run_quic_multiplex_loop(
                         &dgram_ctrl_tx,
                         feedback_builder.as_mut(),
                         Some(&dgram_feedback_tx),
+                        Some(&dgram_nack_tx),
                         role == SessionRole::Client,
                     );
+                    send_video_nacks(&dgram_conn, &mut reassembler, now, rtt);
                 }
                 _ = feedback_tick.tick() => {
                     let expired = reassembler.evict_expired();
@@ -2510,6 +2613,16 @@ async fn run_quic_multiplex_loop(
                         dgram_counters.video_frames_dropped.fetch_add(u64::from(expired), Ordering::Relaxed);
                         video_sync.lost_reference(&dgram_ctrl_tx);
                     }
+                    drain_held_video(
+                        &mut reassembler,
+                        &latest_video,
+                        &mut video_sync,
+                        &dgram_counters,
+                        &dgram_events,
+                        &dgram_ctrl_tx,
+                        feedback_builder.as_mut(),
+                    );
+                    send_video_nacks(&dgram_conn, &mut reassembler, Instant::now(), rtt);
                     video_sync.retry_at(Instant::now(), &dgram_ctrl_tx);
                     if let Some(builder) = feedback_builder.as_mut() {
                         let now = Instant::now();
@@ -2702,6 +2815,7 @@ async fn run_quic_multiplex_loop(
     let mut path_loss_permille = 0u16;
     let mut telemetry_tick = interval(Duration::from_millis(200));
     let mut last_video_frame: Option<u32> = None;
+    let mut retransmit_cache = RetransmitCache::default();
     let mut video_recovery = VideoRecovery::default();
     let mut last_keyframe_sent = None::<Instant>;
     let mut direct = originally_direct;
@@ -2830,8 +2944,16 @@ async fn run_quic_multiplex_loop(
                     }
                 };
                 let mut shards = Vec::with_capacity(packets.len());
+                let mut cached = Vec::new();
                 for packet in packets {
                     if let Ok((header, _)) = crate::protocol::VideoChunkHeader::decode(&packet) {
+                        if !header.is_parity() {
+                            let index = usize::from(header.chunk_idx);
+                            if cached.len() <= index {
+                                cached.resize(index + 1, Bytes::new());
+                            }
+                            cached[index] = packet.clone();
+                        }
                         shards.push(crate::transport::PacerShard {
                             datagram: packet,
                             frame_id: header.frame_id,
@@ -2847,6 +2969,7 @@ async fn run_quic_multiplex_loop(
                         crate::transport::frame_budget(frame.fps) * 3 / 5,
                     );
                 if complete {
+                    retransmit_cache.store(u64::from(frame.frame_id), cached, Instant::now());
                     if frame.is_keyframe {
                         last_keyframe_sent = Some(Instant::now());
                         video_recovery.accepted_keyframe();
@@ -2907,6 +3030,15 @@ async fn run_quic_multiplex_loop(
             Some(ctrl) = internal_ctrl_rx.recv() => {
                 if !allow_outgoing_control(&ctrl, &mut last_outgoing_pli) { continue; }
                 let _ = send_framed_control(&mut ctrl_stream, &ctrl).await;
+            }
+            Some(nack) = nack_rx.recv() => {
+                // BUD-style fast retransmit: resend what the viewer lost while
+                // the frame can still make its deadline.
+                for datagram in retransmit_cache.resend(&nack, Instant::now()) {
+                    if conn.send_datagram(datagram).is_err() {
+                        break;
+                    }
+                }
             }
             Some(mut packet) = feedback_rx.recv() => {
                 let now = Instant::now();
@@ -3195,6 +3327,7 @@ async fn run_raw_udp_loop(
                                 &counters,
                                 &event_tx,
                                 &internal_ctrl_tx,
+                                None,
                                 None,
                                 None,
                                 role == SessionRole::Client,
@@ -4353,4 +4486,26 @@ mod tests {
         std::fs::remove_file(host_file).unwrap();
         std::fs::remove_file(client_file).unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn retransmit_cache_resends_flagged_copies_of_requested_shards() {
+    use crate::protocol::{VideoChunkHeader, VideoNack, packetize_video_frame, video_flags};
+    let now = Instant::now();
+    let packets = packetize_video_frame(9, 0, false, &[7; 2_500], 1_200, 0).unwrap();
+    let mut cache = RetransmitCache::default();
+    cache.store(9, packets.clone(), now);
+    let resent = cache.resend(&VideoNack { frame_id: 9, chunks: vec![1] }, now);
+    assert_eq!(resent.len(), 1);
+    let (header, body) = VideoChunkHeader::decode(&resent[0]).unwrap();
+    assert_eq!(header.chunk_idx, 1);
+    assert_ne!(header.flags & video_flags::RETRANSMIT, 0);
+    assert_eq!(body, VideoChunkHeader::decode(&packets[1]).unwrap().1);
+    // The cached original is untouched, and a whole-frame request returns all.
+    assert_eq!(packets[1][1] & video_flags::RETRANSMIT, 0);
+    assert_eq!(cache.resend(&VideoNack { frame_id: 9, chunks: vec![] }, now).len(), packets.len());
+    // Unknown and expired frames get nothing.
+    assert!(cache.resend(&VideoNack { frame_id: 8, chunks: vec![0] }, now).is_empty());
+    assert!(cache.resend(&VideoNack { frame_id: 9, chunks: vec![0] }, now + Duration::from_secs(1)).is_empty());
 }
