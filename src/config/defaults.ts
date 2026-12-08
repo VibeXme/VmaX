@@ -58,7 +58,7 @@ export const DEFAULT_VMAX_CONFIG: VmaXConfig = {
     upscaling: "off",
     renderer: "auto",
     lockResolution: true,
-    constantFps: false,
+    constantFps: true,
     unlimitedBitrate: false,
     nvenc: DEFAULT_NVENC,
   },
@@ -77,8 +77,8 @@ export const DEFAULT_VMAX_CONFIG: VmaXConfig = {
     // packet is a TCP retransmit stall rather than an isolated datagram.
     fecRedundancyPct: 5,
     hardwareCursor: true,
-    // Complete frames bypass the repair window.
-    packetWindowMs: 16,
+    // Complete frames bypass the repair window. ~2 frames covers internet jitter.
+    packetWindowMs: 30,
     congestionSensitivity: "low_latency",
   },
   customization: {
