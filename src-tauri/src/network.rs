@@ -105,9 +105,11 @@ fn pending_video_cap(
         return ((target_bps as f64 / 8.0 * budget.as_secs_f64()) as usize)
             .clamp(12 * 1024, MAX_QUEUED_DELTA_BYTES);
     }
+    // Three frames of headroom: one frame let any above-average delta on a WAN
+    // path overflow the cap and start a keyframe spiral.
     let budget = NETWORK_RTT_TARGET
         .saturating_sub(rtt / 2)
-        .max(frame_time)
+        .max(frame_time * 3)
         .min(Duration::from_millis(40))
         + recovery_allowance;
     ((target_bps as f64 / 8.0 * budget.as_secs_f64()) as usize)
@@ -2379,6 +2381,11 @@ fn jitter_extends_recovery_without_changing_the_stable_path_window() {
     assert_eq!(
         pending_video_cap(4_000_000, 60, ms(100), true, Duration::ZERO),
         65_536
+    );
+    // A 60 FPS WAN path keeps more than one frame of headroom (40 ms ceiling).
+    assert_eq!(
+        pending_video_cap(24_000_000, 60, ms(60), true, Duration::ZERO),
+        120_000
     );
 }
 

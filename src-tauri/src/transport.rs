@@ -30,7 +30,9 @@ pub const QUIC_DATAGRAM_BUFFER_BYTES: usize = 512 * 1024;
 pub fn paced_wire_rate(video_bps: u32, parity_permille: u16) -> u32 {
     // Include parity and transport headers so a full encoder frame does not
     // consume more than one frame interval on a healthy link.
-    (u64::from(video_bps) * (1060 + u64::from(parity_permille)) / 1000).min(u64::from(u32::MAX))
+    // 1.5x headroom: at ~1x an above-average frame was still leaving when the
+    // next arrived, and the one-slot pacer silently replaced it.
+    (u64::from(video_bps) * (1500 + u64::from(parity_permille)) / 1000).min(u64::from(u32::MAX))
         as u32
 }
 

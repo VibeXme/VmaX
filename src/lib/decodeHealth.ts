@@ -17,7 +17,7 @@
  * two situations that cannot recover on their own are:
  *
  * * the decoder is far enough behind that it can no longer be described as
- *   realtime (`BACKLOG_RESET_FRAMES` of 60 Hz input is a fifth of a second),
+ *   realtime (`BACKLOG_RESET_FRAMES` of 60 Hz input is about 130 ms),
  *   and
  * * it has stopped producing output altogether while work is queued.
  *
@@ -27,11 +27,11 @@
 
 /**
  * Queue depth at which the decoder is no longer keeping up with real time.
- * Four queued frames is ~67 ms at 60 FPS and ~33 ms at 120 FPS. A three-frame
- * burst is still tolerated, but a fourth means the decoder itself has become
- * the latency buffer; resetting is cheaper than displaying stale frames.
+ * Eight queued frames is ~133 ms at 60 FPS and ~67 ms at 120 FPS. Four was
+ * reached by ordinary internet arrival bursts, and every reset costs a
+ * keyframe round trip; past eight the decoder really is the latency buffer.
  */
-export const BACKLOG_RESET_FRAMES = 4;
+export const BACKLOG_RESET_FRAMES = 8;
 
 /**
  * A queued decoder that has produced nothing for this long is stuck rather

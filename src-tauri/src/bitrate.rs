@@ -100,7 +100,8 @@ impl CaptureCadence {
 
         // When target > 60 (e.g. 120Hz Moto G64 / 144Hz monitor), keep uncapped target
         // on clean paths and floor at 60 FPS so it never dips to 45/30 FPS.
-        let caps = if matches!(mode, FramePacing::Motion) {
+        // Balanced holds frame rate like Motion: quality drops before FPS does.
+        let caps = if matches!(mode, FramePacing::Motion | FramePacing::Balanced) {
             [target, target, target, 30]
         } else if target > 60 {
             [target, (target * 3 / 4).max(60), 60, 60]
@@ -136,19 +137,33 @@ fn capture_cadence_waits_for_sustained_changes_and_recovery_headroom() {
             start + Duration::from_millis(ms),
             bitrate,
             60,
-            FramePacing::Balanced,
+            FramePacing::Detail,
         )
     };
+    assert_eq!(fps(0, 5_000_000), 60);
+    assert_eq!(fps(400, 9_000_000), 60);
+    assert_eq!(fps(1_500, 9_000_000), 60);
+    assert_eq!(fps(2_000, 5_000_000), 60);
+    assert_eq!(fps(2_599, 5_000_000), 60);
+    assert_eq!(fps(2_600, 5_000_000), 45);
+    assert_eq!(fps(3_000, 7_500_000), 45);
+    assert_eq!(fps(4_000, 9_000_000), 45);
+    assert_eq!(fps(6_499, 9_000_000), 45);
+    assert_eq!(fps(6_500, 9_000_000), 60);
+}
+
+#[cfg(test)]
+#[test]
+fn balanced_pacing_holds_frame_rate_until_the_floor() {
+    let mut cadence = CaptureCadence::default();
+    let start = Instant::now();
+    let mut fps = |ms, bitrate| {
+        cadence.fps(start + Duration::from_millis(ms), bitrate, 60, FramePacing::Balanced)
+    };
     assert_eq!(fps(0, 2_500_000), 60);
-    assert_eq!(fps(400, 4_000_000), 60);
-    assert_eq!(fps(1_500, 4_000_000), 60);
-    assert_eq!(fps(2_000, 2_500_000), 60);
-    assert_eq!(fps(2_599, 2_500_000), 60);
-    assert_eq!(fps(2_600, 2_500_000), 45);
-    assert_eq!(fps(3_000, 3_100_000), 45);
-    assert_eq!(fps(4_000, 4_000_000), 45);
-    assert_eq!(fps(6_499, 4_000_000), 45);
-    assert_eq!(fps(6_500, 4_000_000), 60);
+    assert_eq!(fps(3_000, 2_500_000), 60);
+    assert_eq!(fps(3_100, 1_000_000), 60);
+    assert_eq!(fps(6_000, 1_000_000), 30);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

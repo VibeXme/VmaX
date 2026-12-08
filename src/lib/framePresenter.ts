@@ -16,12 +16,12 @@
  * So:
  *
  * * every canvas update lands on a display refresh (no mid-frame presents),
- * * a decoded frame superseded before it reaches the display is discarded
- *   instead of queued, so display latency cannot grow,
+ * * at most two decoded frames wait for a refresh, so a bunched pair is shown
+ *   on consecutive refreshes instead of one being dropped; a queue that stays
+ *   full is trimmed back to the newest frame, so latency cannot grow,
  * * the upscale happens once, at display resolution, followed by sharpening,
  *   and
- * * when the client falls behind, the backlog shrinks by itself: the newest
- *   frame is always the one shown.
+ * * when the client falls behind, the backlog shrinks by itself.
  */
 
 import { CasRenderer } from "./casRenderer";
@@ -53,9 +53,17 @@ const MAX_UPSCALE = 2;
 const LAYOUT_INTERVAL_MS = 250;
 /** Keep about three seconds of presentation intervals at 60 Hz. */
 const INTERVAL_WINDOW = 180;
+/**
+ * Frames that may wait for a refresh. Two absorbs network bunching (two
+ * frames inside one vsync) instead of dropping one, at most one frame of delay.
+ */
+const MAX_PENDING = 2;
+/** Refreshes in a row with a waiting frame before we drop back to the newest. */
+const BACKLOG_TRIM_REFRESHES = 30;
 
 export class FramePresenter {
-  private pending: VideoFrame | null = null;
+  private pending: VideoFrame[] = [];
+  private backlogRefreshes = 0;
   private scheduled = 0;
   private renderer: CasRenderer | null = null;
   private rendererTried = false;
@@ -83,13 +91,13 @@ export class FramePresenter {
       frame.close();
       return;
     }
-    // Newest wins. An undrawn frame is already out of date once a newer one
-    // exists, and drawing it would only add latency.
-    if (this.pending) {
+    // Keep a short queue so a bunched pair is shown on two refreshes; beyond
+    // that, the oldest undrawn frame is out of date and is dropped.
+    this.pending.push(frame);
+    while (this.pending.length > MAX_PENDING) {
       this.supersededFrames++;
-      this.pending.close();
+      this.pending.shift()?.close();
     }
-    this.pending = frame;
     if (this.scheduled === 0) {
       this.scheduled = requestAnimationFrame(this.present);
     }
@@ -131,8 +139,9 @@ export class FramePresenter {
       cancelAnimationFrame(this.scheduled);
       this.scheduled = 0;
     }
-    this.pending?.close();
-    this.pending = null;
+    for (const frame of this.pending) frame.close();
+    this.pending = [];
+    this.backlogRefreshes = 0;
     // A hidden window produces no refreshes; do not count the gap as a
     // presented-frame interval.
     this.lastPresentAt = 0;
@@ -146,8 +155,20 @@ export class FramePresenter {
   private readonly present = (): void => {
     this.scheduled = 0;
     const now = performance.now();
-    const frame = this.pending;
-    this.pending = null;
+    // A queue that never drains (stream faster than the display) would keep
+    // one frame of extra latency forever: trim it back to the newest frame.
+    this.backlogRefreshes = this.pending.length > 1 ? this.backlogRefreshes + 1 : 0;
+    if (this.backlogRefreshes >= BACKLOG_TRIM_REFRESHES) {
+      while (this.pending.length > 1) {
+        this.supersededFrames++;
+        this.pending.shift()?.close();
+      }
+      this.backlogRefreshes = 0;
+    }
+    const frame = this.pending.shift();
+    if (this.pending.length > 0) {
+      this.scheduled = requestAnimationFrame(this.present);
+    }
     if (!frame) {
       return;
     }

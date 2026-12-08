@@ -295,7 +295,7 @@ impl Default for VmaXSettingsPayload {
                 renderer: "auto".to_string(),
                 frame_pacing: FramePacing::Motion,
                 lock_resolution: true,
-                constant_fps: false,
+                constant_fps: true,
                 // Adaptive by default: the ceiling is still the user's value,
                 // but congestion feedback may lower it so a weak link stutters
                 // less instead of drowning in retransmission-free datagram loss.
@@ -308,11 +308,11 @@ impl Default for VmaXSettingsPayload {
             },
             network: NetworkSettingsPayload {
                 protocol: "auto".to_string(),
-                // Same path the UI ships: parity for the relayed case, one
-                // frame interval of reassembly slack, and congestion control
+                // Same path the UI ships: parity for the relayed case, about
+                // two frames of reassembly slack for internet jitter, and congestion control
                 // that trades bitrate before it trades latency.
                 fec_redundancy_pct: 5,
-                packet_window_ms: 16,
+                packet_window_ms: 30,
                 hardware_cursor: true,
                 congestion_sensitivity: CongestionSensitivity::LowLatency,
             },
