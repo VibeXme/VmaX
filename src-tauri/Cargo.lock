@@ -7714,6 +7714,7 @@ dependencies = [
  "jni 0.21.1",
  "libc",
  "mini-nvcodec",
+ "netdev",
  "nnnoiseless",
  "opus1",
  "quinn",

@@ -146,6 +146,8 @@ impl Viewer {
     }
 
     pub fn offer(&self, frame: &ReassembledFrame) -> bool {
+        // About 200 ms at 60 FPS.
+        const MAX_BACKLOG: usize = 12;
         let Ok(mut input) = self.pending.0.lock() else {
             return false;
         };
@@ -159,12 +161,14 @@ impl Viewer {
                 input.frames.clear();
                 input.playback.dropped += cleared;
             }
-        } else if input.frames.len() >= 4 {
-            // Queue is backed up; drop the oldest frame and let the decoder
-            // recover on the next keyframe rather than building latency.
-            if input.frames.pop_front().is_some() {
-                input.playback.dropped += 1;
-            }
+        } else if input.frames.len() >= MAX_BACKLOG {
+            // Every queued frame is a reference for the next one, so a short burst is
+            // decoded and only its newest picture shown. A backlog this long means the
+            // decoder stopped: start over from a keyframe.
+            input.playback.dropped += input.frames.len() as u64;
+            input.frames.clear();
+            input.playback.needs_keyframe = true;
+            return true;
         }
         input.frames.push_back((frame.clone(), now));
         self.pending.1.notify_one();
@@ -289,6 +293,10 @@ fn play(hwnd: HWND, input: &(Mutex<Pending>, Condvar)) -> Result<(), String> {
     let mut jitter_filled = 0usize;
     let mut prev_arrival: Option<Instant> = None;
     let mut prev_ts_us: Option<u64> = None;
+    let mut behind;
+    // Hardware decoder restarts since the last shown frame; WebCodecs takes over after this.
+    const MAX_RESTARTS: u32 = 3;
+    let mut restarts = 0u32;
     loop {
         let ((frame, arrival), sharpness) = {
             let mut guard = input
@@ -335,6 +343,8 @@ fn play(hwnd: HWND, input: &(Mutex<Pending>, Condvar)) -> Result<(), String> {
                 .frames
                 .pop_front()
                 .ok_or_else(|| "Viewer frame queue unexpectedly empty".to_string())?;
+            // A newer frame is already waiting: decode this one for its references only.
+            behind = !guard.frames.is_empty();
             (item, guard.sharpness)
         };
         if let (Some(pa), Some(pts)) = (prev_arrival, prev_ts_us) {
@@ -370,7 +380,12 @@ fn play(hwnd: HWND, input: &(Mutex<Pending>, Condvar)) -> Result<(), String> {
             if !frame.is_keyframe {
                 input.0.lock().unwrap().playback.needs_keyframe = true;
                 if stalled_since.elapsed() >= Duration::from_secs(2) {
-                    return Err("Decoder timed out waiting for a keyframe".into());
+                    restarts += 1;
+                    if restarts > MAX_RESTARTS {
+                        return Err("Decoder timed out waiting for a keyframe".into());
+                    }
+                    // Keep waiting; the request above is sent again.
+                    decode_stalled = None;
                 }
                 continue;
             }
@@ -388,13 +403,25 @@ fn play(hwnd: HWND, input: &(Mutex<Pending>, Condvar)) -> Result<(), String> {
             .map_err(|e| e.to_string())?
         else {
             if stalled_since.elapsed() >= Duration::from_secs(2) {
-                return Err("Hardware decoder produced no output".into());
+                restarts += 1;
+                if restarts > MAX_RESTARTS {
+                    return Err("Hardware decoder produced no output".into());
+                }
+                // A wedged decoder recovers from a fresh instance and the next keyframe.
+                tracing::info!(restarts, "Restarting the hardware video decoder");
+                decoder = None;
+                decode_stalled = None;
+                input.0.lock().unwrap().playback.needs_keyframe = true;
             }
             continue;
         };
         decode_stalled = None;
         let decode_us = started.elapsed().as_micros() as u64;
         crate::capture::record_decode_latency_us(decode_us.min(u64::from(u32::MAX)) as u32);
+        if behind {
+            input.0.lock().unwrap().playback.decoded += 1;
+            continue;
+        }
         let render_started = Instant::now();
         let displayed = output.present(&sample, format, sharpness)?;
         let render_submit_us = render_started.elapsed().as_micros() as u64;
@@ -407,6 +434,7 @@ fn play(hwnd: HWND, input: &(Mutex<Pending>, Condvar)) -> Result<(), String> {
         if displayed {
             state.playback.presented += 1;
             presentation_stalled = None;
+            restarts = 0;
         } else {
             state.playback.dropped += 1;
             if !state.visible {

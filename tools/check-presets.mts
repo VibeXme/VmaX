@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { builtinPresets, PERFORMANCE_MODES, performanceModeOf, performanceModePatch } from "../src/config/presets.ts";
 
 // defaults.ts uses extensionless imports Node cannot resolve, so mirror the fields used here.
-const nvenc = { preset: 3, quarterPass: true, aqStrength: 8, minQp: 17, vbvFrames: 1, intraRefresh: true, refreshPeriod: 120, refreshFrames: 1 };
+const nvenc = { preset: 3, quarterPass: true, aqStrength: 8, minQp: 17, vbvFrames: 1, intraRefresh: true, refreshPeriod: 120, refreshFrames: 60 };
 const DEFAULT_VMAX_CONFIG: any = { video: { resolution: "1080p", framerate: 60, framePacing: "motion", nvenc }, network: {}, audio: {} };
 const order = ["720p", "1080p", "1440p", "4K"];
 const presets = builtinPresets(DEFAULT_VMAX_CONFIG as any);

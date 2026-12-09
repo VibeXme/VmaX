@@ -485,7 +485,7 @@ pub enum NetworkEvent {
         invite_uri: String,
     },
     VideoFrameReceived(ReassembledFrame),
-    VideoFramePending(Arc<std::sync::Mutex<Option<ReassembledFrame>>>),
+    VideoFramePending(LatestVideo),
     AudioPacketReceived(AudioPacket),
     InputEventReceived(InputPacket),
     PlayerInput { slot: usize, packet: InputPacket },
@@ -665,7 +665,10 @@ impl SessionTx {
     }
 }
 
-type LatestVideo = Arc<std::sync::Mutex<Option<ReassembledFrame>>>;
+/// Frames waiting for the session loop. A short queue rides out a busy moment in the app:
+/// dropping a delta frame here costs a keyframe round trip and a visible freeze.
+pub(crate) type LatestVideo = Arc<std::sync::Mutex<std::collections::VecDeque<ReassembledFrame>>>;
+const RECEIVED_VIDEO_QUEUE: usize = 8;
 
 /// Queue one decodable access unit and report whether this caused a frame drop.
 /// An inter frame can depend on the pending frame, so only keyframes may replace it.
@@ -674,14 +677,19 @@ pub(crate) fn queue_received_video(
     events: &mpsc::UnboundedSender<NetworkEvent>,
     frame: ReassembledFrame,
 ) -> bool {
-    let mut slot = pending.lock().unwrap_or_else(|error| error.into_inner());
-    if slot.is_some() && !frame.is_keyframe {
+    let mut queue = pending.lock().unwrap_or_else(|error| error.into_inner());
+    let dropped = if frame.is_keyframe {
+        // Nothing after a keyframe needs the frames before it.
+        let skipped = !queue.is_empty();
+        queue.clear();
+        skipped
+    } else if queue.len() >= RECEIVED_VIDEO_QUEUE {
         return true;
-    }
-    let dropped = slot.replace(frame).is_some();
-    if !dropped {
-        let _ = events.send(NetworkEvent::VideoFramePending(Arc::clone(pending)));
-    }
+    } else {
+        false
+    };
+    queue.push_back(frame);
+    let _ = events.send(NetworkEvent::VideoFramePending(Arc::clone(pending)));
     dropped
 }
 
@@ -700,8 +708,12 @@ impl SessionEvents {
     fn take_frame(event: NetworkEvent) -> NetworkEvent {
         match event {
             NetworkEvent::VideoFramePending(slot) => {
-                let frame = slot.lock().unwrap_or_else(|error| error.into_inner()).take();
-                NetworkEvent::VideoFrameReceived(frame.expect("one frame per pending notification"))
+                // A keyframe clears older frames, so a notification can find the queue empty.
+                let frame = slot.lock().unwrap_or_else(|error| error.into_inner()).pop_front();
+                match frame {
+                    Some(frame) => NetworkEvent::VideoFrameReceived(frame),
+                    None => NetworkEvent::VideoFramePending(slot),
+                }
             }
             event => event,
         }
@@ -3527,19 +3539,30 @@ mod tests {
             meta: crate::telemetry::FrameTelemetry::full_range_hardware(0, 1920, 1080),
         };
 
+        // A busy session loop keeps every delta frame, in order.
         assert!(!queue_received_video(&pending, &events, frame(1, true)));
-        assert!(queue_received_video(&pending, &events, frame(2, false)));
+        assert!(!queue_received_video(&pending, &events, frame(2, false)));
         assert!(matches!(
             receiver.try_recv(),
             Ok(NetworkEvent::VideoFrameReceived(frame)) if frame.frame_id == 1
         ));
-        assert!(!queue_received_video(&pending, &events, frame(3, false)));
-        assert!(queue_received_video(&pending, &events, frame(4, true)));
         assert!(matches!(
             receiver.try_recv(),
-            Ok(NetworkEvent::VideoFrameReceived(frame)) if frame.frame_id == 4
+            Ok(NetworkEvent::VideoFrameReceived(frame)) if frame.frame_id == 2
         ));
-        assert!(matches!(receiver.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        // A full queue drops the new delta frame; a keyframe replaces the backlog.
+        for id in 3..3 + RECEIVED_VIDEO_QUEUE as u32 {
+            assert!(!queue_received_video(&pending, &events, frame(id, false)));
+        }
+        assert!(queue_received_video(&pending, &events, frame(20, false)));
+        assert!(queue_received_video(&pending, &events, frame(21, true)));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(NetworkEvent::VideoFrameReceived(frame)) if frame.frame_id == 21
+        ));
+        while let Ok(event) = receiver.try_recv() {
+            assert!(matches!(event, NetworkEvent::VideoFramePending(_)));
+        }
     }
 
     #[tokio::test]

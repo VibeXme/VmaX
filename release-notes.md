@@ -1,7 +1,12 @@
 ## VmaX 6.0.11
 
-Focus: safer joining by code, and cleanup.
+Focus: smooth 60 FPS over the internet, safer joining by code.
 
+- **No more freezes from busy moments:** received frames now wait in a short queue instead of a single slot. Before, if the app was busy for a moment, the next frame was thrown away and the picture froze until a new keyframe arrived (measured about 1.6 times a second on an internet session).
+- **Bunched-up frames stay smooth:** the Windows viewer decodes every frame of a burst and shows the newest, instead of discarding one and freezing.
+- **Hardware decoder recovers instead of giving up:** a stalled decoder is restarted, up to 3 times in a row, instead of switching the whole session to the slower WebCodecs decoder.
+- **No refresh burst every 2 seconds:** the host repainted the full picture in a single frame every 120 frames. Each refresh is now spread over 60 frames, so there's no bitrate spike or blur pulse.
+- **Direct connections with a VPN or tunnel running:** VmaX now offers every home-network address, not only the one the tunnel picks.
 - **Correct keyframe marking:** only frames a decoder can really start from are marked as keyframes. Before, a frame that only repeated the stream's setup headers could be marked too, and a phone decoder restarting on it got no full picture.
 - **Joining by code asks first (Auto connection):** with the full invite link, viewers still join at once. Someone who types only the 8-character code now gets an "Allow?" prompt on the host PC, because the code is easy to see or overhear. Deny removes just that viewer; hosting continues. With a fixed QUIC or Raw UDP connection, the code and link still join at once.
 - **NVIDIA power helper:** skipped on PCs without an NVIDIA driver, and its error is written to the log when it can't change the setting.

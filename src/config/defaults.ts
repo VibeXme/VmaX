@@ -39,7 +39,7 @@ const DEFAULT_NVENC: NvencSettings = {
   quarterPass: true,
   intraRefresh: true,
   refreshPeriod: 120,
-  refreshFrames: 1,
+  refreshFrames: 60,
 };
 
 export const DEFAULT_VMAX_CONFIG: VmaXConfig = {
@@ -159,7 +159,10 @@ function migrateRefreshPeriod(value: unknown): number {
 function migrateRefreshFrames(period: unknown, frames: unknown): number {
   const storedPeriod = Math.round(asClampedNumber(period, 2, 600, DEFAULT_NVENC.refreshPeriod));
   const clamped = Math.round(asClampedNumber(frames, 1, 60, DEFAULT_NVENC.refreshFrames));
-  return storedPeriod === 60 && clamped === 5 ? DEFAULT_NVENC.refreshFrames : clamped;
+  // 60/5 and 120/1 were earlier defaults; both refreshed in a burst.
+  return (storedPeriod === 60 && clamped === 5) || (storedPeriod === 120 && clamped === 1)
+    ? DEFAULT_NVENC.refreshFrames
+    : clamped;
 }
 
 /**

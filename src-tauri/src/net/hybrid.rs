@@ -903,7 +903,7 @@ async fn client_stream<T: StreamTransport>(
             link.send(message.encode_datagram()?).await?;
         }
     }
-    let pending = Arc::new(SyncMutex::new(None));
+    let pending = crate::network::LatestVideo::default();
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_seen = Instant::now();

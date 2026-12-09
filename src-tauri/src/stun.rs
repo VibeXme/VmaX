@@ -317,8 +317,13 @@ pub async fn gather_candidates(
         lan_addrs.push(canonical_addr(local_addr));
     } else {
         if ipv4 {
-            if let Some(primary_ip) = discover_primary_lan_ip() {
-                lan_addrs.push(SocketAddr::new(primary_ip, port));
+            // A VPN or proxy tunnel can own the default route, so the routed address alone
+            // may hide the Wi-Fi or Ethernet address a peer on the same network must use.
+            for ip in private_ipv4_addrs().into_iter().chain(discover_primary_lan_ip()) {
+                let addr = SocketAddr::new(ip, port);
+                if !lan_addrs.contains(&addr) {
+                    lan_addrs.push(addr);
+                }
             }
             lan_addrs.push(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port));
         }
@@ -347,6 +352,17 @@ pub async fn gather_candidates(
     }
 }
 
+
+/// Private IPv4 addresses (10/8, 172.16/12, 192.168/16) of every interface that is up.
+fn private_ipv4_addrs() -> Vec<IpAddr> {
+    netdev::get_interfaces()
+        .into_iter()
+        .filter(|interface| interface.is_up() && !interface.is_loopback())
+        .flat_map(|interface| interface.ipv4.into_iter().map(|net| net.addr()))
+        .filter(|ip| ip.is_private())
+        .map(IpAddr::V4)
+        .collect()
+}
 
 pub fn discover_primary_lan_ip() -> Option<IpAddr> {
     discover_routed_ip("8.8.8.8:80")

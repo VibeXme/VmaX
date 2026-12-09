@@ -45,14 +45,12 @@ impl Default for NvencSettings {
             min_qp: 17,
             quarter_pass: true,
             intra_refresh: true,
-            // One refreshing row per frame: the intra band is thin enough to
-            // be invisible, and because it never stops, the bit cost is spread
-            // evenly instead of landing as a quality pulse every refresh
-            // period. A wide band (the old 60/5 default) spent the same total
-            // bits in a burst, and the rest of the picture visibly softened
-            // while it swept past.
+            // NVENC refreshes the whole picture over `refresh_frames` frames, so
+            // each frame carries a thin intra band of 1/60 of the picture. A short
+            // wave (1 frame, or the old 5) is a near-keyframe every period: a bit
+            // burst or a visible blur pulse that a one-frame VBV cannot absorb.
             refresh_period: 120,
-            refresh_frames: 1,
+            refresh_frames: 60,
         }
     }
 }
