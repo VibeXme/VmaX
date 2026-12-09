@@ -1000,7 +1000,7 @@ export function App() {
               {(page === "home" || page === "sessions") && (page === "sessions" && mode === "host" ? (
                 <>
                   <header className="vmax-home">
-                    <div><h1>Host this PC</h1><p>Share this screen at {config.video.resolution === "native" ? "native resolution" : config.video.resolution} and {config.video.framerate} FPS. You approve each viewer before they see anything.</p></div>
+                    <div><h1>Host this PC</h1><p>Share this screen at {config.video.resolution === "native" ? "native resolution" : config.video.resolution} and {config.video.framerate} FPS. Anyone with your invite link joins right away, so share it only with people you trust.</p></div>
                   </header>
                   <div className="vmax-group vmax-form">
                     <div className="vmax-row">

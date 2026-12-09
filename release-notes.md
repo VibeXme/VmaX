@@ -1,16 +1,10 @@
-## VmaX 6.0.9
+## VmaX 6.0.10
 
-Focus: a steady stream, a cleaner app, and a Linux build.
+Focus: hold 1080p at 60 FPS.
 
-- **Linux app:** an AppImage that runs on most distros (download, `chmod +x`, run), plus `.deb` and `.rpm` packages. It works as a viewer.
-- **New interface:** a calmer layout with Connect, Host and Friends tabs, grouped settings and a bottom tab bar on phones.
-- **Touch controller fits any screen:** buttons are placed from the screen corners and shrink to fit, so no layout or size setting pushes them off screen. The mirrored layout keeps the D-pad and face buttons in the right order.
-- **No join prompt:** anyone with your invite link joins straight away. Share the link only with people you trust.
-- **Black screen fixed:** when the phone's video decoder restarts mid-stream, the picture now comes back instead of staying black.
-- **Keyboard fixed:** if Windows drops the keyboard hook, typing switches back to normal input on its own, and keys held before capture started no longer get stuck.
-- **Auto connection over mobile data:** longer timeouts for the relay and direct checks, so 5G connections pick the direct path instead of failing or falling back to the relay.
-- **Steadier frame rate:** when the encoder can't keep up with 60 FPS, the host holds a smooth 30 instead of stuttering, and returns to 60 when it can.
-- **New defaults:** 1080p, 40 Mbps, sharpness 55.
+- **NVIDIA GPUs stay at full speed while hosting:** VmaX now sets NVIDIA's "Prefer maximum performance" power mode for itself (its own "VmaX" driver profile, nothing else is changed). On a quiet desktop the GPU used to clock down until encoding took 20 ms a frame and the stream fell to 30 FPS; it now stays around 6–7 ms and holds 60 FPS. Laptops with two GPUs keep capturing the screen normally.
+- **Phone decoder recovers in a blink:** when an Android hardware decoder stops taking frames, VmaX restarts it after 0.2 s instead of freezing for 2 s and then switching to the slower WebView decoder for the rest of the session. An occasional stall no longer costs smooth video for good.
+- **Host page text:** now says that anyone with the invite link joins right away.
 
 ### Downloads
 
@@ -21,4 +15,4 @@ Focus: a steady stream, a cleaner app, and a Linux build.
 
 Android may require a clean install if the APK signing certificate differs from your installed version. Uninstalling removes local app data.
 
-See the [regional relay guide](https://github.com/VibeXme/VmaX/blob/v6.0.9/deploy/server/README.md) for self-hosting.
+See the [regional relay guide](https://github.com/VibeXme/VmaX/blob/v6.0.10/deploy/server/README.md) for self-hosting.

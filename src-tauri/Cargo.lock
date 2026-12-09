@@ -7694,7 +7694,7 @@ dependencies = [
 
 [[package]]
 name = "vmax"
-version = "6.0.9"
+version = "6.0.10"
 dependencies = [
  "anyhow",
  "async-trait",

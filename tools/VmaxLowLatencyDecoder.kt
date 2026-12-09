@@ -40,9 +40,9 @@ object VmaxLowLatencyDecoder {
     private val inputs = ArrayDeque<Int>()
     // Access units waiting for a MediaCodec input buffer (decoder start can take 100+ ms).
     private val queued = ArrayDeque<AccessUnit>()
-    // A Wi-Fi stall delivers a burst of frames; at ~14 ms each the decoder catches up, so
-    // only a backlog of about a second is worth throwing away.
-    private const val MAX_QUEUED = 30
+    // Rust already drops superseded frames upstream, so a backlog here means MediaCodec stopped
+    // taking input; 200 ms at 60 FPS is long enough to tell, short enough to hide the restart.
+    private const val MAX_QUEUED = 12
     private var inputPosted = false
     private var output: Output? = null
     private val submitPending = Runnable {
@@ -241,9 +241,9 @@ object VmaxLowLatencyDecoder {
         } else {
             if (waitingForKeyframe || stream != (queued.lastOrNull()?.format ?: format)) return
             if (queued.size >= MAX_QUEUED) {
-                // The decoder fell too far behind; resync on the next IDR.
-                queued.clear()
-                waitingForKeyframe = true
+                // MediaCodec stopped taking input (MTK HEVC can wedge mid-stream): a fresh
+                // codec on the next IDR recovers in ~150 ms instead of waiting for the watchdog.
+                release()
                 nativeNotifyDecoderReset()
                 return
             }

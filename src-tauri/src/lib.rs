@@ -33,6 +33,8 @@ pub mod native_d3d11;
 pub(crate) mod net;
 pub mod network;
 pub mod nvenc;
+#[cfg(target_os = "windows")]
+mod nvprefs;
 pub mod opus_audio;
 pub mod pacer;
 pub mod pacing;
@@ -478,6 +480,11 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "windows")]
+    if std::env::args().any(|arg| arg == nvprefs::HELPER_ARG) {
+        std::process::exit(nvprefs::apply_exit_code());
+    }
+
     #[cfg(target_os = "android")]
     install_crash_handler();
 
@@ -505,6 +512,10 @@ pub fn run() {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .try_init();
+
+    // Keeps NVIDIA clocks up so NVENC holds 60 FPS on a quiet desktop.
+    #[cfg(target_os = "windows")]
+    std::thread::spawn(nvprefs::prefer_max_performance);
 
     let builder = tauri::Builder::default();
     #[cfg(desktop)]

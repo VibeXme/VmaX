@@ -48,6 +48,7 @@ static FORCE_WEBVIEW: AtomicBool = AtomicBool::new(false);
 /// a restart is far smoother than the WebView path, but a decoder that keeps stalling is broken.
 static NATIVE_RESTARTS: AtomicU32 = AtomicU32::new(0);
 const MAX_NATIVE_RESTARTS: u32 = 2;
+const RESTART_BUDGET_REFILL: Duration = Duration::from_secs(60);
 /// Number of frames dropped because the Kotlin decoder could not keep up.
 static BACKLOG_DROPS: AtomicU64 = AtomicU64::new(0);
 /// Visible picture size reported by MediaCodec after output format negotiation.
@@ -346,6 +347,15 @@ pub(crate) fn recover_stalled_decoder() -> bool {
 }
 
 fn force_webview() -> bool {
+    // A stall a minute apart is a rare hiccup, not a broken decoder: refill the budget.
+    static LAST_RESTART: Mutex<Option<Instant>> = Mutex::new(None);
+    let now = Instant::now();
+    if lock(&LAST_RESTART)
+        .replace(now)
+        .is_some_and(|last| now.duration_since(last) >= RESTART_BUDGET_REFILL)
+    {
+        NATIVE_RESTARTS.store(0, Ordering::Relaxed);
+    }
     if NATIVE_RESTARTS.fetch_add(1, Ordering::Relaxed) < MAX_NATIVE_RESTARTS {
         call_decoder("restartDecoder");
         NEEDS_KEYFRAME.store(true, Ordering::Release);
