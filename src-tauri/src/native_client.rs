@@ -273,6 +273,107 @@ impl Drop for MediaFoundation {
     }
 }
 
+/// Adaptive playout buffer: maps the host's frame timestamps onto local time and
+/// holds each frame until `host time + fastest transit + jitter buffer`.
+struct Playout {
+    origin: Instant,
+    /// Lowest recent `arrival - sent` offset (µs), i.e. the fastest transit seen.
+    base_us: Option<i64>,
+    /// How late recent frames were relative to `base_us` (µs).
+    lateness: [u32; 64],
+    next: usize,
+    filled: usize,
+}
+
+impl Playout {
+    /// Links this steady play with no added delay, for the lowest latency.
+    const CLEAN_US: u32 = 2_000;
+    /// Most delay added on a bad link; beyond this the latency costs more than a hitch.
+    const MAX_DELAY_US: u32 = 50_000;
+
+    fn new() -> Self {
+        Self { origin: Instant::now(), base_us: None, lateness: [0; 64], next: 0, filled: 0 }
+    }
+
+    fn now_us(&self, at: Instant) -> i64 {
+        at.saturating_duration_since(self.origin).as_micros() as i64
+    }
+
+    fn observe(&mut self, arrival: Instant, sent_us: u64) {
+        let offset = self.now_us(arrival) - sent_us as i64;
+        let base = match self.base_us {
+            // A new stream or a clock jump of over a second starts over.
+            Some(base) if offset >= base && offset - base < 1_000_000 => {
+                // Creep up so sender clock drift cannot leave every frame "late".
+                base + ((offset - base) / 512).max(1)
+            }
+            _ => offset,
+        };
+        self.base_us = Some(base);
+        self.lateness[self.next] = (offset - base).clamp(0, i64::from(u32::MAX)) as u32;
+        self.next = (self.next + 1) % self.lateness.len();
+        self.filled = (self.filled + 1).min(self.lateness.len());
+    }
+
+    /// Buffer to add: the 95th-percentile lateness, zero on a clean link.
+    fn delay_us(&self) -> u32 {
+        if self.filled < 16 {
+            return 0;
+        }
+        let mut sorted = self.lateness;
+        let recent = &mut sorted[..self.filled];
+        recent.sort_unstable();
+        let p95 = recent[(self.filled * 95).div_ceil(100) - 1];
+        if p95 <= Self::CLEAN_US { 0 } else { p95.min(Self::MAX_DELAY_US) }
+    }
+
+    /// How long until a frame sent at `sent_us` is due, or `None` if it is due now.
+    fn wait(&self, sent_us: u64, delay_us: u32) -> Option<Duration> {
+        let due = sent_us as i64 + self.base_us? + i64::from(delay_us);
+        let left = due - self.now_us(Instant::now());
+        (left > 0).then(|| Duration::from_micros(left.min(i64::from(Self::MAX_DELAY_US)) as u64))
+    }
+}
+
+#[cfg(test)]
+mod playout_tests {
+    use super::*;
+
+    #[test]
+    fn clean_link_adds_no_delay_and_jittery_link_is_buffered() {
+        let mut clean = Playout::new();
+        let start = clean.origin;
+        for i in 0..64u64 {
+            clean.observe(start + Duration::from_micros(i * 16_667 + 500), i * 16_667);
+        }
+        assert_eq!(clean.delay_us(), 0);
+
+        // Start in the past so the simulated second of frames has already happened.
+        let mut bad = Playout { origin: Instant::now() - Duration::from_secs(2), ..Playout::new() };
+        let start = bad.origin;
+        for i in 0..64u64 {
+            let late = if i % 4 == 0 { 25_000 } else { 0 };
+            bad.observe(start + Duration::from_micros(i * 16_667 + late), i * 16_667);
+        }
+        let delay = bad.delay_us();
+        assert!((20_000..=Playout::MAX_DELAY_US).contains(&delay), "{delay}");
+
+        // A frame far in the past is due now; one sent "now" waits about the buffer.
+        assert!(bad.wait(0, delay).is_none());
+        let sent_now = (bad.now_us(Instant::now()) - bad.base_us.unwrap()) as u64;
+        assert!(bad.wait(sent_now, delay).is_some_and(|wait| wait.as_micros() as u32 <= delay));
+    }
+
+    #[test]
+    fn huge_clock_jump_resets_the_base() {
+        let mut playout = Playout::new();
+        let start = playout.origin;
+        playout.observe(start + Duration::from_millis(10), 0);
+        playout.observe(start + Duration::from_secs(5), 16_667);
+        assert!(playout.lateness[1] == 0);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Format {
     codec: VideoCodec,
@@ -288,11 +389,7 @@ fn play(hwnd: HWND, input: &(Mutex<Pending>, Condvar)) -> Result<(), String> {
     let mut previous = None;
     let mut decode_stalled = None;
     let mut presentation_stalled = None;
-    let mut jitter_window = [0u32; 64];
-    let mut jitter_idx = 0usize;
-    let mut jitter_filled = 0usize;
-    let mut prev_arrival: Option<Instant> = None;
-    let mut prev_ts_us: Option<u64> = None;
+    let mut playout = Playout::new();
     let mut behind;
     // Hardware decoder restarts since the last shown frame; WebCodecs takes over after this.
     const MAX_RESTARTS: u32 = 3;
@@ -308,55 +405,26 @@ fn play(hwnd: HWND, input: &(Mutex<Pending>, Condvar)) -> Result<(), String> {
             if guard.stopped {
                 return Ok(());
             }
-            // Adaptive micro-jitter hold (0 ms on clean LAN, up to 10 ms on jittery Wi-Fi/WAN).
-            // If more than 1 frame is already queued, decode immediately to drain backlog.
-            if guard.frames.len() == 1 && jitter_filled >= 8 {
-                let mut sorted = [0u32; 64];
-                sorted[..jitter_filled].copy_from_slice(&jitter_window[..jitter_filled]);
-                sorted[..jitter_filled].sort_unstable();
-                let p95 = sorted[((jitter_filled * 95).div_ceil(100)).saturating_sub(1)];
-                let hold_us = if p95 <= 1_500 {
-                    0
-                } else {
-                    ((p95 as f32) * 0.8) as u64
-                }
-                .min(10_000);
-                if hold_us > 0 {
-                    let queued_at = guard.frames.front().map(|(_, t)| *t).unwrap_or_else(Instant::now);
-                    let target = queued_at + Duration::from_micros(hold_us);
-                    let now = Instant::now();
-                    if target > now {
-                        let (next_guard, _) = input
-                            .1
-                            .wait_timeout_while(guard, target - now, |pending| {
-                                !pending.stopped && pending.frames.len() <= 1
-                            })
-                            .map_err(|_| "Viewer lock poisoned".to_string())?;
-                        guard = next_guard;
-                        if guard.stopped {
-                            return Ok(());
-                        }
-                    }
+            // Show each frame at the host's rhythm plus a buffer sized to this link's
+            // jitter, so a late frame and the one after it are not shown back to back.
+            let delay = playout.delay_us();
+            if let Some(wait) = guard.frames.front().and_then(|(f, _)| playout.wait(f.timestamp_us, delay)) {
+                guard = input
+                    .1
+                    .wait_timeout_while(guard, wait, |pending| !pending.stopped)
+                    .map_err(|_| "Viewer lock poisoned".to_string())?
+                    .0;
+                if guard.stopped {
+                    return Ok(());
                 }
             }
-            let item = guard
-                .frames
-                .pop_front()
-                .ok_or_else(|| "Viewer frame queue unexpectedly empty".to_string())?;
-            // A newer frame is already waiting: decode this one for its references only.
-            behind = !guard.frames.is_empty();
+            // A backlog overflow can clear the queue while we wait.
+            let Some(item) = guard.frames.pop_front() else { continue };
+            // The next frame is already due: decode this one for its references only.
+            behind = guard.frames.front().is_some_and(|(f, _)| playout.wait(f.timestamp_us, delay).is_none());
             (item, guard.sharpness)
         };
-        if let (Some(pa), Some(pts)) = (prev_arrival, prev_ts_us) {
-            let recv_delta = arrival.saturating_duration_since(pa).as_micros() as i64;
-            let send_delta = frame.timestamp_us.saturating_sub(pts) as i64;
-            let delta = (recv_delta - send_delta).unsigned_abs().min(u64::from(u32::MAX)) as u32;
-            jitter_window[jitter_idx] = delta;
-            jitter_idx = (jitter_idx + 1) % jitter_window.len();
-            jitter_filled = (jitter_filled + 1).min(jitter_window.len());
-        }
-        prev_arrival = Some(arrival);
-        prev_ts_us = Some(frame.timestamp_us);
+        playout.observe(arrival, frame.timestamp_us);
         let format = Format {
             codec: VideoCodec::from_u8(frame.codec).ok_or("Unknown video codec")?,
             width: u32::from(frame.meta.width),
