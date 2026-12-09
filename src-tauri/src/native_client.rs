@@ -63,6 +63,9 @@ struct Pending {
 pub struct Viewer {
     hwnd: usize,
     pending: Arc<(Mutex<Pending>, Condvar)>,
+    /// Last clip applied: picture size, then each hole. Unchanged clips are not
+    /// reapplied, because each reapply repaints the whole video window (the flicker).
+    clip: Mutex<Vec<i32>>,
 }
 
 impl Viewer {
@@ -86,7 +89,7 @@ impl Viewer {
             let _ = unsafe { DestroyWindow(hwnd) };
             return Err(error.to_string());
         }
-        Ok(Self { hwnd: raw, pending })
+        Ok(Self { hwnd: raw, pending, clip: Mutex::new(Vec::new()) })
     }
 
     pub fn layout(&self, layout: SurfaceLayout) -> Result<(), String> {
@@ -103,29 +106,36 @@ impl Viewer {
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 return Ok(());
             }
-            // Clear rectangles occupied by interactive WebView controls from the HWND.
-            let region = CreateRectRgn(0, 0, picture.width, picture.height);
-            if region.is_invalid() {
-                return Err("Could not clip the native video window".into());
-            }
-            for rect in layout.controls.into_iter().take(32) {
+            // Holes for interactive WebView controls. Compare before touching the
+            // region: SetWindowRgn repaints the window, so an unchanged clip costs a
+            // full-window flash on every layout tick.
+            let mut key = vec![picture.width as i32, picture.height as i32];
+            for rect in layout.controls.iter().take(32) {
                 let left = rect.x.saturating_sub(picture.x);
                 let top = rect.y.saturating_sub(picture.y);
-                let exclusion = CreateRectRgn(
-                    left,
-                    top,
-                    left.saturating_add(rect.width),
-                    top.saturating_add(rect.height),
-                );
-                if !exclusion.is_invalid() {
-                    CombineRgn(Some(region), Some(region), Some(exclusion), RGN_DIFF);
-                    let _ = DeleteObject(exclusion.into());
+                key.extend([left, top, left.saturating_add(rect.width), top.saturating_add(rect.height)]);
+            }
+            let mut applied = self.clip.lock().unwrap_or_else(|error| error.into_inner());
+            if *applied != key {
+                let region = CreateRectRgn(0, 0, picture.width, picture.height);
+                if region.is_invalid() {
+                    return Err("Could not clip the native video window".into());
                 }
+                for hole in key[2..].chunks_exact(4) {
+                    let exclusion = CreateRectRgn(hole[0], hole[1], hole[2], hole[3]);
+                    if !exclusion.is_invalid() {
+                        CombineRgn(Some(region), Some(region), Some(exclusion), RGN_DIFF);
+                        let _ = DeleteObject(exclusion.into());
+                    }
+                }
+                // No redraw: the video repaints every frame, and the WebView is not under the video.
+                if SetWindowRgn(hwnd, Some(region), false) == 0 {
+                    let _ = DeleteObject(region.into());
+                    return Err("Could not apply the native video clip".into());
+                }
+                *applied = key;
             }
-            if SetWindowRgn(hwnd, Some(region), true) == 0 {
-                let _ = DeleteObject(region.into());
-                return Err("Could not apply the native video clip".into());
-            }
+            drop(applied);
             let flags = SWP_NOACTIVATE
                 | if self.playback().size.is_some() {
                     SWP_SHOWWINDOW
