@@ -22,7 +22,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch};
 
 use super::host::{HOST_FULL_CODE, HOST_FULL_REASON, MAX_PLAYERS, PlayerPresence};
 use crate::{
@@ -104,6 +104,8 @@ struct HostState {
     strict: AtomicBool,
     codec: AtomicU32,
     backlog: VideoBacklog,
+    /// A viewer that joined with the bare room code waits here for the host's answer.
+    pending_join: SyncMutex<Option<oneshot::Sender<bool>>>,
 }
 
 struct Player {
@@ -159,7 +161,13 @@ impl HostControl {
             strict: AtomicBool::new(config.strict_upload_bps.is_some()),
             codec: AtomicU32::new(config.host_codec.unwrap_or(VideoCodec::Hevc) as u32),
             backlog: VideoBacklog::new(),
+            pending_join: SyncMutex::default(),
         }))
+    }
+
+    /// Answers the waiting code-only viewer. Returns false when nobody is waiting.
+    pub(crate) fn answer_join(&self, allow: bool) -> bool {
+        self.0.pending_join.lock().unwrap().take().is_some_and(|reply| reply.send(allow).is_ok())
     }
 
     pub(crate) fn update_budget(&self, target: u32, upload: u32, fixed: bool, strict: bool) {
@@ -276,7 +284,18 @@ impl Room {
         let (mut send, mut recv) =
             tokio::time::timeout(Duration::from_secs(5), connection.accept_bi()).await??;
         let hello: Hello = setup::read(&mut recv).await?;
-        ensure!(hello.token == self.token.as_ref(), "Invalid invitation");
+        // The full link carries the key and joins at once; a bare room code needs the host's yes.
+        if hello.token != self.token.as_ref() {
+            let (reply, answer) = oneshot::channel();
+            {
+                let mut pending = self.state.0.pending_join.lock().unwrap();
+                ensure!(pending.as_ref().is_none_or(|old| old.is_closed()), "Host is answering another viewer");
+                *pending = Some(reply);
+            }
+            let _ = self.events.send(NetworkEvent::JoinRequest);
+            let allowed = matches!(tokio::time::timeout(Duration::from_secs(60), answer).await, Ok(Ok(true)));
+            ensure!(allowed, "The host did not allow this viewer");
+        }
         let codecs = supported_codecs(hello.codecs);
         let Ok(permit) = self.state.0.permits.clone().try_acquire_owned() else {
             connection.close(HOST_FULL_CODE.into(), HOST_FULL_REASON);
@@ -599,6 +618,13 @@ fn hybrid_error(error: anyhow::Error) -> NetworkError {
     NetworkError::Hybrid(format!("{error:#}"))
 }
 
+/// The invite the regional relay gives to anyone who types the room code: no key.
+fn public_invite(invite: &url::Url) -> String {
+    let mut public = invite.clone();
+    public.query_pairs_mut().clear().extend_pairs(invite.query_pairs().filter(|(name, _)| name != "key"));
+    public.to_string()
+}
+
 pub(crate) async fn run_host(
     state: HostControl,
     config: NetworkConfig,
@@ -635,7 +661,7 @@ pub(crate) async fn run_host(
         .append_pair("key", &token);
     let region = if let Some(url) = regional::endpoint(&config.signaling_url) {
         Some(Arc::new(
-            regional::Room::register(url, invite.to_string())
+            regional::Room::register(url, public_invite(&invite))
                 .await
                 .map_err(hybrid_error)?,
         ))
@@ -771,9 +797,8 @@ async fn connect_client(
             .map(|(_, value)| value.into_owned())
     };
     let ticket = super::parse_host_ticket(&field("ticket").context("Missing host ticket")?)?;
-    let token = field("key")
-        .filter(|key| key.len() == 32)
-        .context("Missing invitation key")?;
+    // A link from a bare room code has no key; the host is then asked to allow the viewer.
+    let token = field("key").filter(|key| key.len() == 32).unwrap_or_default();
     set_phase(ConnectionPhase::HolePunching, telemetry, events).await;
     let endpoint = super::bind_client().await?;
     // Over mobile data the relay and address lookup can take well over 10 s.
@@ -1096,12 +1121,16 @@ mod tests {
             let full_invite = invite(&mut host).await;
             let code = host.telemetry.lock().await.room_code.clone().unwrap();
             assert!(regional::is_code(&code));
-            assert_eq!(
-                regional::lookup(&regional::endpoint(&cfg.signaling_url).unwrap(), &code)
-                    .await
-                    .unwrap(),
-                full_invite,
-            );
+            let looked_up = regional::lookup(&regional::endpoint(&cfg.signaling_url).unwrap(), &code)
+                .await
+                .unwrap();
+            assert!(!looked_up.contains("key="));
+            let approver = host.tx.hybrid.clone().unwrap();
+            tokio::spawn(async move {
+                while !approver.answer_join(true) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
             let mut raw = start_client_session(cfg.clone(), code).await.unwrap();
             connected(&mut raw).await;
             assert!(matches!(

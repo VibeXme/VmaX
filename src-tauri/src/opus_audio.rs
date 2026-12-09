@@ -7,8 +7,7 @@
 use bytes::Bytes;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
-use core::num::NonZeroU32;
-use opus1::{Application, Bitrate, Channels, OpusDecoder, OpusEncoder, SampleRate};
+use opus1::{Channels, OpusDecoder, SampleRate};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -440,6 +439,8 @@ pub fn start_client_opus_audio_playback() -> Result<OpusAudioPlaybackHandle, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::num::NonZeroU32;
+    use opus1::{Application, Bitrate, OpusEncoder};
 
     #[test]
     fn opus_playback_buffer_creation() {

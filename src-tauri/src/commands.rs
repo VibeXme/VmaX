@@ -34,7 +34,6 @@ use crate::signaling::{DiscoveredHost, LocalSignalingServer, RoomSummary};
 use crate::stun::discover_primary_lan_ip;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use std::ffi::c_void;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
@@ -1992,6 +1991,9 @@ fn register_session<'a>(
                     NetworkEvent::InviteReady { .. } => {
                         emit_packet_log(&ctx.app, "SIGNAL", "LOCAL", "Invite ready".into());
                     }
+                    NetworkEvent::JoinRequest => {
+                        let _ = ctx.app.emit("vmax://join-request", ());
+                    }
                     NetworkEvent::PlayerPresence(presence) => {
                         let _ = ctx.app.emit(crate::net::host::PLAYER_PRESENCE_EVENT, presence);
                         #[cfg(target_os = "windows")]
@@ -2902,7 +2904,8 @@ async fn start_host_session_internal(
     }
     let protocol = cfg.protocol;
     let initial_bps = cfg.initial_bitrate_bps;
-    // Owner's choice: anyone holding the invite link (it carries a 32-character key) joins without a prompt.
+    // Owner's choice: viewers join without a prompt. Auto (hybrid) hosting still asks per viewer
+    // when someone joins with the bare room code instead of the full link, which carries a key.
     let viewer_trusted = true;
 
     let handle = net_start_host(cfg).await.map_err(|e| e.to_string())?;
@@ -3879,9 +3882,15 @@ pub fn set_guest_input_permissions(
     Ok(())
 }
 
-/// The host's answer to "Allow this viewer?". A refusal is handled by the UI stopping the session.
+/// The host's answer to "Allow this viewer?". Returns true when it went to a single waiting
+/// viewer; otherwise a refusal is handled by the UI stopping the session.
 #[tauri::command]
-pub fn answer_join_request(state: State<'_, AppState>, allow: bool) -> Result<(), String> {
+pub async fn answer_join_request(state: State<'_, AppState>, allow: bool) -> Result<bool, String> {
+    if let Some(host) = state.active_tx.lock().await.as_ref().and_then(|tx| tx.hybrid.clone())
+        && host.answer_join(allow)
+    {
+        return Ok(true);
+    }
     let pipeline = state
         .active_pipeline
         .lock()
@@ -3895,7 +3904,7 @@ pub fn answer_join_request(state: State<'_, AppState>, allow: bool) -> Result<()
         controls.connected.store(true, Ordering::Relaxed);
         controls.force_idr.store(true, Ordering::Release);
     }
-    Ok(())
+    Ok(false)
 }
 
 #[tauri::command]
@@ -4362,19 +4371,6 @@ pub async fn get_opus_plc_stats(
     Ok(0)
 }
 
-#[cfg(target_os = "windows")]
-use std::os::windows::ffi::OsStrExt;
-
-#[cfg(target_os = "windows")]
-fn hwnd_from_raw(raw: u64) -> HWND {
-    HWND(raw as *mut c_void)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn hwnd_from_raw(_raw: u64) -> u64 {
-    0
-}
-
 /// Crash log directory: %TEMP%\VmaX
 fn crash_log_dir() -> std::path::PathBuf {
     std::env::temp_dir().join("VmaX")
@@ -4386,10 +4382,6 @@ fn crash_log_path() -> std::path::PathBuf {
 
 fn startup_log_path() -> std::path::PathBuf {
     crash_log_dir().join("startup.log")
-}
-
-fn ensure_log_dir() {
-    let _ = std::fs::create_dir_all(crash_log_dir());
 }
 
 /// Read the crash log file if it exists

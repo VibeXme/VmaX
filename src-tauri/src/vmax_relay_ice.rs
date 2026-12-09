@@ -43,26 +43,3 @@ pub fn default_free_ice_endpoints() -> Vec<IceEndpoint> {
         },
     ]
 }
-
-/// Selects the lowest-latency viable path based on local interface & NAT probe results
-pub fn select_best_path(
-    lan_reachable: bool,
-    tailscale_ip_present: bool,
-    stun_punch_succeeded: bool,
-    cloudflare_turn_configured: bool,
-    metered_turn_configured: bool,
-) -> ConnectionPath {
-    if lan_reachable {
-        ConnectionPath::DirectLan
-    } else if tailscale_ip_present {
-        ConnectionPath::TailscaleMesh
-    } else if stun_punch_succeeded {
-        ConnectionPath::DirectInternetPunch
-    } else if cloudflare_turn_configured {
-        ConnectionPath::CloudflareTurn
-    } else if metered_turn_configured {
-        ConnectionPath::MeteredOpenRelay
-    } else {
-        ConnectionPath::CustomWssRelay
-    }
-}

@@ -1,10 +1,12 @@
-## VmaX 6.0.10
+## VmaX 6.0.11
 
-Focus: hold 1080p at 60 FPS.
+Focus: safer joining by code, and cleanup.
 
-- **NVIDIA GPUs stay at full speed while hosting:** VmaX now sets NVIDIA's "Prefer maximum performance" power mode for itself (its own "VmaX" driver profile, nothing else is changed). On a quiet desktop the GPU used to clock down until encoding took 20 ms a frame and the stream fell to 30 FPS; it now stays around 6–7 ms and holds 60 FPS. Laptops with two GPUs keep capturing the screen normally.
-- **Phone decoder recovers in a blink:** when an Android hardware decoder stops taking frames, VmaX restarts it after 0.2 s instead of freezing for 2 s and then switching to the slower WebView decoder for the rest of the session. An occasional stall no longer costs smooth video for good.
-- **Host page text:** now says that anyone with the invite link joins right away.
+- **Correct keyframe marking:** only frames a decoder can really start from are marked as keyframes. Before, a frame that only repeated the stream's setup headers could be marked too, and a phone decoder restarting on it got no full picture.
+- **Joining by code asks first (Auto connection):** with the full invite link, viewers still join at once. Someone who types only the 8-character code now gets an "Allow?" prompt on the host PC, because the code is easy to see or overhear. Deny removes just that viewer; hosting continues. With a fixed QUIC or Raw UDP connection, the code and link still join at once.
+- **NVIDIA power helper:** skipped on PCs without an NVIDIA driver, and its error is written to the log when it can't change the setting.
+- **Startup:** an unusual character in a launch argument no longer crashes the app.
+- **Cleanup:** removed about 800 lines of unused code.
 
 ### Downloads
 
@@ -13,6 +15,6 @@ Focus: hold 1080p at 60 FPS.
 - `VmaX-Linux-x86_64.AppImage` for any 64-bit Linux, plus `VmaX-Linux-amd64.deb` and `VmaX-Linux-x86_64.rpm`
 - `VmaX-Relay-Linux-x86_64.tar.gz` for a self-hosted Linux signaling relay
 
-Android may require a clean install if the APK signing certificate differs from your installed version. Uninstalling removes local app data.
+Earlier GitHub APKs were each signed with a different key, so Android may refuse to update over them. Uninstall the old app first (this removes saved PCs and settings).
 
-See the [regional relay guide](https://github.com/VibeXme/VmaX/blob/v6.0.10/deploy/server/README.md) for self-hosting.
+See the [regional relay guide](https://github.com/VibeXme/VmaX/blob/v6.0.11/deploy/server/README.md) for self-hosting.

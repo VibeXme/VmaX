@@ -490,6 +490,8 @@ pub enum NetworkEvent {
     InputEventReceived(InputPacket),
     PlayerInput { slot: usize, packet: InputPacket },
     PlayerPresence(crate::net::host::PlayerPresence),
+    /// A viewer joined with the bare room code and waits for the host's answer.
+    JoinRequest,
     PlayerControl { slot: usize, message: ControlMessage },
     RumbleReceived(crate::haptics::Rumble),
     KeyframeRequested {

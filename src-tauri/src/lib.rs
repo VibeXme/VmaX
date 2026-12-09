@@ -49,7 +49,6 @@ pub mod signaling;
 pub mod stun;
 pub mod telemetry;
 pub mod transport;
-mod vmax_audio_aaudio_opus;
 mod vmax_relay_ice;
 pub mod wan_transport;
 
@@ -469,7 +468,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             tray = tray.icon(icon);
         }
         tray.build(app)?;
-        if std::env::args().any(|arg| arg == "--minimized")
+        if std::env::args_os().any(|arg| arg == "--minimized")
             && let Some(window) = app.get_webview_window("main")
         {
             let _ = window.hide();
@@ -481,7 +480,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "windows")]
-    if std::env::args().any(|arg| arg == nvprefs::HELPER_ARG) {
+    if std::env::args_os().any(|arg| arg == nvprefs::HELPER_ARG) {
         std::process::exit(nvprefs::apply_exit_code());
     }
 

@@ -84,13 +84,19 @@ pub const HELPER_ARG: &str = "--nvprefs";
 pub fn prefer_max_performance() {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let status = std::env::current_exe().and_then(|exe| {
-        std::process::Command::new(exe).arg(HELPER_ARG).creation_flags(CREATE_NO_WINDOW).status()
+    // No NVIDIA driver installed: nothing to set.
+    let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    if !std::path::Path::new(&system).join("System32").join("nvapi64.dll").exists() {
+        return;
+    }
+    let output = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe).arg(HELPER_ARG).creation_flags(CREATE_NO_WINDOW).output()
     });
-    match status.map(|s| s.code()) {
-        Ok(Some(0)) => tracing::info!("NVIDIA power mode set to prefer maximum performance for VmaX"),
-        Ok(Some(1)) => tracing::debug!("NVIDIA power mode already prefers maximum performance"),
-        other => tracing::info!(?other, "NVIDIA power mode not changed"),
+    match output {
+        Ok(out) if out.status.code() == Some(0) => tracing::info!("NVIDIA power mode set to prefer maximum performance for VmaX"),
+        Ok(out) if out.status.code() == Some(1) => tracing::debug!("NVIDIA power mode already prefers maximum performance"),
+        Ok(out) => tracing::info!(code = ?out.status.code(), error = %String::from_utf8_lossy(&out.stderr).trim(), "NVIDIA power mode not changed"),
+        Err(error) => tracing::info!(%error, "NVIDIA power mode helper did not start"),
     }
 }
 
@@ -99,7 +105,10 @@ pub fn apply_exit_code() -> i32 {
     match apply() {
         Ok(true) => 0,
         Ok(false) => 1,
-        Err(_) => 2,
+        Err(error) => {
+            eprintln!("{error}");
+            2
+        }
     }
 }
 

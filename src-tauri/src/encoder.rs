@@ -33,14 +33,16 @@ pub fn is_annex_b_keyframe(codec: VideoCodec, data: &[u8]) -> bool {
             let hdr = data[nalu_idx];
             match codec {
                 VideoCodec::H264 => {
+                    // Only an IDR slice starts a decodable picture: intra refresh repeats the
+                    // SPS on ordinary P frames, and a decoder restarted on one of them stalls.
                     let nalu_type = hdr & 0x1F;
-                    if nalu_type == 5 || nalu_type == 7 {
+                    if nalu_type == 5 {
                         return true;
                     }
                 }
                 VideoCodec::Hevc | VideoCodec::HevcMain10 | VideoCodec::Hevc444 => {
                     let nalu_type = (hdr >> 1) & 0x3F;
-                    if (16..=21).contains(&nalu_type) || nalu_type == 32 || nalu_type == 33 {
+                    if (16..=21).contains(&nalu_type) {
                         return true;
                     }
                 }
@@ -2069,6 +2071,10 @@ mod av1_keyframe_tests {
         // Annex-B H.264: a NAL type 5 (IDR) is a key frame, type 1 is not.
         assert!(is_keyframe(VideoCodec::H264, &[0, 0, 0, 1, 0x65, 0x88]));
         assert!(!is_keyframe(VideoCodec::H264, &[0, 0, 0, 1, 0x41, 0x9A]));
+        // Parameter sets in front of a P slice (intra refresh) do not make a keyframe.
+        assert!(!is_keyframe(VideoCodec::H264, &[0, 0, 0, 1, 0x67, 0x64, 0, 0, 0, 1, 0x41, 0x9A]));
+        assert!(!is_keyframe(VideoCodec::Hevc, &[0, 0, 0, 1, 0x40, 0x01, 0, 0, 0, 1, 0x42, 0x01, 0, 0, 0, 1, 0x02, 0x01]));
+        assert!(is_keyframe(VideoCodec::Hevc, &[0, 0, 0, 1, 0x40, 0x01, 0, 0, 0, 1, 0x26, 0x01, 0xAF]));
         // An AV1 byte stream fed to the H.26x scanner must not crash or lie.
         assert!(!is_av1_keyframe(&[0x00]));
     }

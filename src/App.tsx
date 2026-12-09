@@ -842,10 +842,10 @@ export function App() {
       {viewerRequest && (
         <aside role="alertdialog" aria-label="Viewer wants to connect" className="fixed z-[90] bottom-4 right-4 max-w-[calc(100vw-2rem)] space-y-3 rounded-xl border border-zinc-700 bg-zinc-950 p-4 text-sm text-zinc-100 shadow-xl">
           <h2 className="font-semibold">Someone wants to connect</h2>
-          <p>They will see this screen and can use the keyboard, mouse and controller.</p>
+          <p>If you allow them, they see this screen and can use the keyboard, mouse and controller.</p>
           <div className="vmax-chip-row">
             <button type="button" className="vmax-primary" onClick={() => { setViewerRequest(false); void invoke("answer_join_request", { allow: true }).catch((error) => setUiError(String(error))); }}>Allow</button>
-            <button type="button" className="vmax-secondary" onClick={() => { setViewerRequest(false); void invoke("answer_join_request", { allow: false }).catch(() => {}); void handleStop(); }}>Deny and stop hosting</button>
+            <button type="button" className="vmax-secondary" onClick={() => { setViewerRequest(false); void invoke<boolean>("answer_join_request", { allow: false }).then((perViewer) => { if (!perViewer) void handleStop(); }, () => void handleStop()); }}>Deny</button>
           </div>
         </aside>
       )}
@@ -1000,7 +1000,7 @@ export function App() {
               {(page === "home" || page === "sessions") && (page === "sessions" && mode === "host" ? (
                 <>
                   <header className="vmax-home">
-                    <div><h1>Host this PC</h1><p>Share this screen at {config.video.resolution === "native" ? "native resolution" : config.video.resolution} and {config.video.framerate} FPS. Anyone with your invite link joins right away, so share it only with people you trust.</p></div>
+                    <div><h1>Host this PC</h1><p>Share this screen at {config.video.resolution === "native" ? "native resolution" : config.video.resolution} and {config.video.framerate} FPS. {config.network.protocol === "auto" ? "Anyone with your full invite link joins right away; someone who types just the code has to be allowed by you." : "Anyone with your invite link or code joins right away, so share them only with people you trust."}</p></div>
                   </header>
                   <div className="vmax-group vmax-form">
                     <div className="vmax-row">
