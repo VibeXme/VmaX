@@ -3,6 +3,11 @@
 Focus: smooth 60 FPS over the internet, safer joining by code.
 
 - **No more freezes from busy moments:** received frames now wait in a short queue instead of a single slot. Before, if the app was busy for a moment, the next frame was thrown away and the picture froze until a new keyframe arrived (measured about 1.6 times a second on an internet session).
+- **Controller driver download:** when the host is missing the free ViGEmBus controller driver, the host screen shows a notice with a Download driver button.
+- **Blocked input is explained:** the host warns when the game in front runs as administrator, which makes Windows silently drop remote keyboard and mouse.
+- **Overlay:** Ctrl+Shift+M opens it even while the game has the keyboard, opening it frees a locked mouse, it no longer flickers over the hardware video, and the top bar shows ping and packet loss.
+- **Fixed bitrate protects latency:** Fixed mode steps down while the link is clearly congested and climbs back to your target afterwards, instead of filling the upload.
+- **Diagnostics:** the Windows hardware viewer is labeled "D3D11 hardware (native)".
 - **Smoother on bad internet (Windows viewer):** frames are now shown at the host's steady rhythm, with a small buffer sized to the link's jitter. A clean link adds nothing; a jittery one adds up to 50 ms, so a late frame no longer bunches up with the next one.
 - **Bunched-up frames stay smooth:** the Windows viewer decodes every frame of a burst and shows the newest, instead of discarding one and freezing.
 - **Hardware decoder recovers instead of giving up:** a stalled decoder is restarted, up to 3 times in a row, instead of switching the whole session to the slower WebCodecs decoder.

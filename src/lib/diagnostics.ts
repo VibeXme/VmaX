@@ -95,7 +95,7 @@ export function buildDiagnosticsReport(
   const ua = (context.userAgent ?? "").trim();
 
   const decoder = snapshot.nativePath
-    ? "MediaCodec (native surface)"
+    ? /^win/i.test(platform) ? "D3D11 hardware (native)" : "MediaCodec (native surface)"
     : snapshot.hardwareDecode === false
       ? "WebCodecs (software)"
       : snapshot.hardwareDecode === true

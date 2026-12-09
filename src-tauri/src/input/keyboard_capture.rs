@@ -15,6 +15,7 @@ use windows::{
 
 pub enum CaptureEvent {
     Key(FrontendInputPayload),
+    ToggleOverlay,
     Released,
 }
 
@@ -55,6 +56,11 @@ impl Capture {
             .fold(0, |mask, &scan| mask | modifier(scan));
         if pressed && (code, modifiers) == self.shortcut {
             return Action::Release;
+        }
+        // Ctrl+Shift+M opens the stream overlay even while keys go to the host.
+        if pressed && code == 0x32 && modifiers == 3 {
+            let _ = self.sender.send(CaptureEvent::ToggleOverlay);
+            return Action::Forward;
         }
         if pressed {
             self.held.insert(code);
@@ -193,4 +199,12 @@ fn keys_held_before_capture_are_released_by_the_page() {
     assert!(matches!(capture.key(0x38, true), Action::Forward));
     assert!(matches!(capture.key(0x58, true), Action::Release));
     assert!(matches!(events.try_recv(), Ok(CaptureEvent::Key(_))));
+    capture.held.clear();
+    assert!(matches!(capture.key(0x1d, true), Action::Forward));
+    assert!(matches!(capture.key(0x2a, true), Action::Forward));
+    assert!(matches!(capture.key(0x32, true), Action::Forward));
+    while let Ok(event) = events.try_recv() {
+        if matches!(event, CaptureEvent::ToggleOverlay) { return; }
+    }
+    panic!("Ctrl+Shift+M did not toggle the overlay");
 }

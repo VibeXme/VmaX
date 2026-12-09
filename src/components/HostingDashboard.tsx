@@ -1,9 +1,13 @@
 import { useState } from "react";
-import { Check, Copy, Globe, Radio, Square, Users, Wifi } from "lucide-react";
+import { Check, Copy, Download, Globe, Radio, Square, Users, Wifi } from "lucide-react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { QRCodeSVG } from "qrcode.react";
 import { connectionPathLabel, type ConnectionPhase, type HardwareTelemetry, type NetworkTelemetry, type PacketLogEntry, type VmaXConfig } from "../types";
 import { HardwareStats } from "./HardwareStats";
 import { PingGraph } from "./PingGraph";
+
+// The free, signed installer for the virtual Xbox controller driver guests play through.
+const CONTROLLER_DRIVER_URL = "https://github.com/nefarius/ViGEmBus/releases/latest";
 
 interface HostingDashboardProps {
   telemetry: NetworkTelemetry;
@@ -127,6 +131,15 @@ export function HostingDashboard({ telemetry, hardware, pingSamples, config, log
           </dl>
         )}
 
+        {logs.some((entry) => entry.summary.includes("ViGEmBus")) && (
+          <div role="alert" className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-100">
+            <span>Guests can't use a controller: this PC is missing the free ViGEmBus controller driver.</span>
+            <button type="button" onClick={() => void openUrl(CONTROLLER_DRIVER_URL).catch(() => {})}
+              className="flex shrink-0 items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 font-medium text-zinc-950 hover:bg-amber-400">
+              <Download size={15} /> Download driver
+            </button>
+          </div>
+        )}
         <details className="vmax-disclosure">
           <summary>Stream details</summary>
           <div className="vmax-form">

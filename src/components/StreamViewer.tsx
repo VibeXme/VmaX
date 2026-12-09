@@ -562,11 +562,18 @@ export function StreamViewer({
         width: Math.round((x + width) * scale) - Math.round(x * scale),
         height: Math.round((y + height) * scale) - Math.round(y * scale),
       });
+      // Snap the holes cut for the overlay to a 16 px grid: live numbers change the
+      // overlay's width every tick, and each region change repaints the video.
+      const snapped = (rect: DOMRect) => {
+        const left = Math.floor(rect.left / 16) * 16;
+        const top = Math.floor(rect.top / 16) * 16;
+        return pixels(left, top, Math.ceil(rect.right / 16) * 16 - left, Math.ceil(rect.bottom / 16) * 16 - top);
+      };
       const controls = windowsClient
         ? Array.from(document.querySelectorAll("[data-stream-controls], [data-native-video-overlay]"))
             .map((element) => element.getBoundingClientRect())
             .filter((rect) => rect.width > 0 && rect.height > 0)
-            .map((rect) => pixels(rect.x, rect.y, rect.width, rect.height))
+            .map(snapped)
         : [];
       const layout = {
         picture: pixels(bounds.rect.x + bounds.x, bounds.rect.y + bounds.y, bounds.width, bounds.height),
@@ -593,7 +600,8 @@ export function StreamViewer({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", update);
     };
-  }, [windowsClient, androidClient, connected, inputBlocked, viewerSharpness]);
+    // Re-run on overlay changes so the hole opens with the overlay, not up to 100 ms later.
+  }, [windowsClient, androidClient, connected, inputBlocked, viewerSharpness, overlayVisible, connectionOpen]);
 
   useEffect(() => {
     if (!connected || inputBlocked) releaseKeyboardCapture();
@@ -814,6 +822,11 @@ export function StreamViewer({
     };
   }, []);
 
+  // An open overlay needs a free mouse pointer to be clicked.
+  useEffect(() => {
+    if (overlayVisible && document.pointerLockElement === canvasRef.current) document.exitPointerLock?.();
+  }, [overlayVisible]);
+
   useEffect(() => {
     function handleOverlayHotkey(event: KeyboardEvent) {
       if (!event.ctrlKey || !event.shiftKey || event.altKey) return;
@@ -823,7 +836,14 @@ export function StreamViewer({
       setOverlayVisible((visible) => !visible);
     }
     window.addEventListener("keydown", handleOverlayHotkey, true);
-    return () => window.removeEventListener("keydown", handleOverlayHotkey, true);
+    // While keys go to the host, the keyboard hook reports the hotkey instead.
+    const hooked = hasTauriRuntime()
+      ? listen("vmax://toggle-stream-overlay", () => setOverlayVisible((visible) => !visible))
+      : null;
+    return () => {
+      window.removeEventListener("keydown", handleOverlayHotkey, true);
+      void hooked?.then((off) => off()).catch(() => {});
+    };
   }, []);
 
   useEffect(() => {
@@ -1843,6 +1863,10 @@ export function StreamViewer({
                 </span>
                 <span className="stream-summary">
                   Network {displayNetworkMs !== null ? `${displayNetworkMs.toFixed(2)}ms` : "—"}
+                </span>
+                <span className="stream-summary">
+                  Ping {pingMs > 0 ? `${Math.round(pingMs)}ms` : "—"}
+                  {packetLossPct !== undefined ? ` · Loss ${packetLossPct.toFixed(1)}%` : ""}
                 </span>
                 <span
                   className={`stream-summary ${displayPipelineMs !== null && displayPipelineMs <= 20 ? "text-emerald-300" : ""}`}

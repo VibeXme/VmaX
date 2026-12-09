@@ -120,6 +120,53 @@ pub struct HeldRemoteInputs {
     last_absolute: Option<(i32, i32)>,
 }
 
+/// True when the window in front belongs to an administrator process and VmaX is not
+/// one: Windows then drops injected keyboard and mouse input without reporting it.
+#[cfg(target_os = "windows")]
+pub fn foreground_blocks_input() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    // None: the token is unreadable, which from a normal process means it is elevated.
+    fn elevated(process: HANDLE) -> Option<bool> {
+        unsafe {
+            let mut token = HANDLE::default();
+            OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+            let mut info = TOKEN_ELEVATION::default();
+            let mut len = 0;
+            let read = GetTokenInformation(
+                token,
+                TokenElevation,
+                Some((&raw mut info).cast()),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut len,
+            );
+            let _ = CloseHandle(token);
+            read.ok()?;
+            Some(info.TokenIsElevated != 0)
+        }
+    }
+    unsafe {
+        if elevated(GetCurrentProcess()) != Some(false) {
+            return false;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let blocked = elevated(process) != Some(false);
+        let _ = CloseHandle(process);
+        blocked
+    }
+}
+
 /// True while a game has hidden the cursor to read raw mouse movement.
 #[cfg(target_os = "windows")]
 pub fn cursor_hidden() -> bool {

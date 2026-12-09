@@ -1687,6 +1687,8 @@ fn register_session<'a>(
             let mut held_inputs = HeldRemoteInputs::default();
             #[cfg(target_os = "windows")]
             let mut last_input_rejection: Option<Instant> = None;
+            #[cfg(target_os = "windows")]
+            let mut elevation_check: Option<(Instant, bool)> = None;
             // Told to the viewer so it can lock its mouse while a game hides the cursor.
             #[cfg(target_os = "windows")]
             let mut cursor_was_hidden = false;
@@ -2306,17 +2308,24 @@ fn register_session<'a>(
                                 {
                                     cursor_was_hidden = hidden;
                                 }
-                                if !accepted
+                                // Windows drops input to an administrator window silently, so
+                                // `accepted` stays true: check the window in front once a second.
+                                if elevation_check.is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1)) {
+                                    elevation_check = Some((Instant::now(), crate::input::foreground_blocks_input()));
+                                }
+                                let elevated = elevation_check.is_some_and(|(_, blocked)| blocked);
+                                if (!accepted || elevated)
                                     && last_input_rejection
                                         .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
                                 {
                                     last_input_rejection = Some(Instant::now());
-                                    emit_packet_log(
-                                        &ctx.app,
-                                        "INPUT",
-                                        "WARN",
-                                        "Windows rejected remote keyboard or mouse input. Check whether the foreground game is running as administrator.".into(),
-                                    );
+                                    let message = if elevated {
+                                        "The window in front runs as administrator, so Windows blocks remote keyboard and mouse. Restart VmaX as administrator on this PC."
+                                    } else {
+                                        "Windows rejected remote keyboard or mouse input."
+                                    };
+                                    tracing::warn!("{message}");
+                                    emit_packet_log(&ctx.app, "INPUT", "WARN", message.into());
                                 }
                                 if let (
                                     Some(taps),
@@ -3796,6 +3805,9 @@ pub async fn set_fullscreen_keyboard_capture(
                         Some(CaptureEvent::Key(input)) => {
                             let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
                             if tx.input_tx.send(build_input_packet(seq, input)).await.is_err() { break; }
+                        }
+                        Some(CaptureEvent::ToggleOverlay) => {
+                            let _ = app.emit("vmax://toggle-stream-overlay", ());
                         }
                         _ => break,
                     }

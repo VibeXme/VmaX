@@ -2430,6 +2430,23 @@ fn video_reassembly_windows(
     (delta, KEYFRAME_SEND_DEADLINE)
 }
 
+/// Whether the adaptive stepper sets the rate. Fixed mode holds its target while the
+/// link carries it; a congested link gets the stepper until it climbs back, because a
+/// full uplink adds far more latency than the lost quality is worth.
+fn fixed_yields(fixed: bool, congested: bool, current: u32, ceiling: u32) -> bool {
+    !fixed || congested || current < ceiling
+}
+
+#[cfg(test)]
+#[test]
+fn fixed_bitrate_steps_down_only_while_the_link_is_congested() {
+    assert!(fixed_yields(false, false, 20, 20));
+    assert!(!fixed_yields(true, false, 20, 20));
+    assert!(fixed_yields(true, true, 20, 20));
+    // Climbing back after congestion stays with the stepper until the target is reached.
+    assert!(fixed_yields(true, false, 17, 20));
+}
+
 #[cfg(test)]
 #[test]
 fn fixed_bitrate_uses_the_host_target_and_honors_the_viewer_limit() {
@@ -3177,12 +3194,12 @@ async fn run_quic_multiplex_loop(
                 }
                 overrides.apply_bitrate_policy(&mut decision);
                 let (ceiling, fixed) = overrides.bitrate_policy();
-                if role == SessionRole::Host && !fixed {
-                    // A full send queue means the path cannot carry the bitrate, even when
-                    // RTT still looks normal. Treat it as congestion so the bitrate drops.
-                    let congested = path_loss_permille > 20 || decision.loss_pct > 2.0
-                        || qstats.path.rtt > qstats.path.min_rtt + Duration::from_millis(25)
-                        || overrides.backlog.saturated();
+                // A full send queue means the path cannot carry the bitrate, even when
+                // RTT still looks normal. Treat it as congestion so the bitrate drops.
+                let congested = path_loss_permille > 20 || decision.loss_pct > 2.0
+                    || qstats.path.rtt > qstats.path.min_rtt + Duration::from_millis(25)
+                    || overrides.backlog.saturated();
+                if role == SessionRole::Host && fixed_yields(fixed, congested, reported_target, ceiling) {
                     decision.target_bitrate_bps = stream_rate.update(Instant::now(), reported_target, ceiling, stream_codec, congested);
                     decision.encoder_reconfigure_recommended = decision.target_bitrate_bps != reported_target;
                     if decision.encoder_reconfigure_recommended {
@@ -3476,8 +3493,8 @@ async fn run_raw_udp_loop(
                 }
                 overrides.apply_bitrate_policy(&mut decision);
                 let (ceiling, fixed) = overrides.bitrate_policy();
-                if role == SessionRole::Host && !fixed {
-                    let congested = decision.loss_pct > 2.0 || decision.rtt_ms > decision.min_rtt_ms + 25.0;
+                let congested = decision.loss_pct > 2.0 || decision.rtt_ms > decision.min_rtt_ms + 25.0;
+                if role == SessionRole::Host && fixed_yields(fixed, congested, reported_target, ceiling) {
                     decision.target_bitrate_bps = stream_rate.update(Instant::now(), reported_target, ceiling, stream_codec, congested);
                     decision.encoder_reconfigure_recommended = decision.target_bitrate_bps != reported_target;
                     if decision.encoder_reconfigure_recommended {
