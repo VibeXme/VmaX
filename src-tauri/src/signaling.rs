@@ -382,6 +382,10 @@ impl DatagramRoute for NoDatagramRoute {
 }
 
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(12);
+const RELAY_KEEPALIVE: Duration = Duration::from_secs(20);
+const MAX_CONNECTIONS: usize = 256;
+// Waiting rooms may hold at most half the connection budget, so joins and friend commands still fit.
+const MAX_ROOMS: usize = MAX_CONNECTIONS / 2;
 const MAX_RELAY_PACKET: usize = 4096;
 const LAN_DISCOVERY_PORT: u16 = 8788;
 const DISCOVERY_QUERY: &[u8; 8] = b"VMAXLAN1";
@@ -587,19 +591,31 @@ impl RelayConnection {
         let mut buf = [0; MAX_RELAY_PACKET];
         let websocket_closed = std::sync::atomic::AtomicBool::new(false);
         let to_relay = async {
+            // Keeps the idle fallback WebSocket alive through proxies after a UDP upgrade.
+            let mut keepalive = interval(RELAY_KEEPALIVE);
+            keepalive.tick().await;
             loop {
-                let len = udp
-                    .recv(&mut buf)
-                    .await
-                    .map_err(tokio_tungstenite::tungstenite::Error::Io)?;
-                if route.try_send(&buf[..len]).await {
+                let packet = tokio::select! {
+                    received = udp.recv(&mut buf) => Message::Binary(bytes::Bytes::copy_from_slice(
+                        &buf[..received.map_err(tokio_tungstenite::tungstenite::Error::Io)?],
+                    )),
+                    _ = keepalive.tick() => Message::Ping(bytes::Bytes::new()),
+                };
+                if let Message::Binary(data) = &packet
+                    && route.try_send(data).await
+                {
                     continue;
                 }
                 if websocket_closed.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Err(SignalingError::Closed);
+                    // Path lease gap after relay loss: drop, QUIC retransmits and probes revalidate.
+                    continue;
                 }
-                send.send(Message::Binary(bytes::Bytes::copy_from_slice(&buf[..len])))
-                    .await?;
+                if let Err(error) = send.send(packet).await {
+                    if !route.has_path() {
+                        return Err(error.into());
+                    }
+                    websocket_closed.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         };
         let from_relay = async {
@@ -850,7 +866,9 @@ impl LocalSignalingServer {
         let discovery_addr = discovery
             .as_ref()
             .and_then(|socket| socket.local_addr().ok());
-        let capacity = Arc::new(Semaphore::new(256));
+        let capacity = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        // Only the all-interfaces LAN server lists rooms; loopback binds sit behind a public proxy or tunnel.
+        let list_rooms = local_addr.ip().is_unspecified();
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
 
         tokio::spawn(async move {
@@ -876,14 +894,15 @@ impl LocalSignalingServer {
                                 let mailbox = Arc::clone(&mailbox);
                                 connections.spawn(async move {
                                     let _permit = permit;
-                                    if let Err(error) = handle_relay_conn(stream, rooms, mailbox).await {
+                                    if let Err(error) = handle_relay_conn(stream, rooms, mailbox, list_rooms).await {
                                         debug!(%peer, %error, "signaling connection ended");
                                     }
                                 });
                             }
                             Err(error) => {
+                                // Transient (RST before accept, EMFILE): keep serving; the pause avoids a busy loop.
                                 warn!(%error, "signaling accept failed");
-                                break;
+                                tokio::time::sleep(Duration::from_millis(50)).await;
                             }
                         }
                     }
@@ -930,6 +949,7 @@ async fn handle_relay_conn(
     stream: TcpStream,
     rooms: Rooms,
     mailbox: Arc<Mutex<FriendMailbox>>,
+    list_rooms: bool,
 ) -> Result<(), SignalingError> {
     stream
         .set_nodelay(true)
@@ -986,7 +1006,10 @@ async fn handle_relay_conn(
             send_message(&mut ws, response).await?;
         }
         SignalingMessage::ListRooms => {
-            let listing = {
+            // An empty listing still answers reachability probes.
+            let listing = if !list_rooms {
+                Vec::new()
+            } else {
                 let rooms = rooms.lock().await;
                 let mut summary: Vec<RoomSummary> = rooms
                     .iter()
@@ -1035,12 +1058,18 @@ async fn handle_relay_conn(
             let id = rand::random();
             {
                 let mut rooms = rooms.lock().await;
-                if rooms.contains_key(&code) {
+                let full = rooms.len() >= MAX_ROOMS;
+                if full || rooms.contains_key(&code) {
                     drop(rooms);
                     return send_message(
                         &mut ws,
                         SignalingMessage::Error {
-                            message: "room code is already in use".to_string(),
+                            message: if full {
+                                "relay is full"
+                            } else {
+                                "room code is already in use"
+                            }
+                            .to_string(),
                         },
                     )
                     .await;
@@ -1063,7 +1092,7 @@ async fn handle_relay_conn(
                     },
                 )
                 .await?;
-                let mut heartbeat = interval(Duration::from_secs(20));
+                let mut heartbeat = interval(RELAY_KEEPALIVE);
                 loop {
                     tokio::select! {
                         peer = &mut matched => break peer.map_err(|_| SignalingError::Closed),
@@ -1811,7 +1840,9 @@ mod tests {
 
     #[tokio::test]
     async fn relay_lists_joinable_rooms_with_host_names() {
-        let mut server = LocalSignalingServer::start("127.0.0.1:0").await.unwrap();
+        let mut server = LocalSignalingServer::start_with_discovery_port("0.0.0.0:0", 0)
+            .await
+            .unwrap();
         let url = server.ws_url.clone();
         let (ready_tx, ready_rx) = oneshot::channel();
         let host = tokio::spawn(async move {
@@ -1862,6 +1893,85 @@ mod tests {
         assert_eq!(rooms[0].code, "LIST-0001");
         host.abort();
         saved_host.abort();
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn upgraded_session_survives_relay_loss_during_a_path_gap() {
+        struct LapsedPath;
+        impl DatagramRoute for LapsedPath {
+            fn has_path(&self) -> bool {
+                true
+            }
+            async fn try_send(&self, _: &[u8]) -> bool {
+                false
+            }
+        }
+        let mut server = LocalSignalingServer::start("127.0.0.1:0").await.unwrap();
+        let url = server.ws_url.clone();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let host = tokio::spawn(async move {
+            signal_as_host(
+                &url,
+                "GAPS-0001".into(),
+                "a".repeat(64),
+                vec![],
+                None,
+                false,
+                None,
+                None,
+                Some(ready_tx),
+            )
+            .await
+            .unwrap()
+        });
+        ready_rx.await.unwrap();
+        let client = signal_as_client(&server.ws_url, "GAPS-0001".into(), "b".repeat(64), vec![])
+            .await
+            .unwrap();
+        let host_relay = host.await.unwrap().relay.unwrap();
+        let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bridge = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        app.connect(bridge.local_addr().unwrap()).await.unwrap();
+        bridge.connect(app.local_addr().unwrap()).await.unwrap();
+        let forward = host_relay.forward_routes(&bridge, LapsedPath);
+        tokio::pin!(forward);
+        // The relay drops both WebSockets, then QUIC sends while the UDP lease is lapsed.
+        server.stop();
+        drop(client);
+        let lapsed = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            app.send(b"quic").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        tokio::select! {
+            result = &mut forward => panic!("forwarding ended during a path gap: {result:?}"),
+            _ = lapsed => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn public_relay_does_not_list_room_codes() {
+        let mut server = LocalSignalingServer::start("127.0.0.1:0").await.unwrap();
+        let url = server.ws_url.clone();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let host = tokio::spawn(async move {
+            signal_as_host(
+                &url,
+                "LIST-0002".into(),
+                "host-fp".into(),
+                Vec::new(),
+                None,
+                false,
+                None,
+                Some("Gaming Rig".into()),
+                Some(ready_tx),
+            )
+            .await
+        });
+        ready_rx.await.unwrap();
+        assert!(list_relay_rooms(&server.ws_url).await.unwrap().is_empty());
+        host.abort();
         server.stop();
     }
 }

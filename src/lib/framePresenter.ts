@@ -67,6 +67,7 @@ export class FramePresenter {
   private scheduled = 0;
   private renderer: CasRenderer | null = null;
   private rendererTried = false;
+  private watchedCanvas: HTMLCanvasElement | null = null;
   private context2d: CanvasRenderingContext2D | null = null;
   private disposed = false;
   private frameWidth = 0;
@@ -201,6 +202,15 @@ export class FramePresenter {
     if (!this.rendererTried) {
       this.rendererTried = true;
       this.renderer = CasRenderer.create(canvas);
+      if (this.watchedCanvas !== canvas) {
+        this.watchedCanvas = canvas;
+        // Chromium only restores a lost WebGL context whose loss was preventDefault()ed.
+        canvas.addEventListener("webglcontextlost", (event) => event.preventDefault());
+        canvas.addEventListener("webglcontextrestored", () => {
+          this.renderer = null;
+          this.rendererTried = false;
+        });
+      }
     }
     if (this.renderer?.draw(frame, this.effectiveSharpness(canvas))) {
       // If the 2D fallback was used earlier (WebGL context lost), it sits on

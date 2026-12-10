@@ -3,7 +3,16 @@ import { ImageUp, X } from "lucide-react";
 
 function parseScannedInvite(value: string | undefined) {
   const invite = value?.trim();
-  if (!invite || invite.length > 4096 || !/^vmax:\/\/join\/[a-z0-9]{4}-[a-z0-9]{4}\?/i.test(invite)) return null;
+  if (!invite || invite.length > 4096) return null;
+  // The default "auto" host shares hybrid invites, which carry an iroh ticket instead of a signaling URL.
+  if (/^vmax:\/\/join\/auto\?/i.test(invite)) {
+    try {
+      return new URL(invite).searchParams.get("ticket") ? invite : null;
+    } catch {
+      return null;
+    }
+  }
+  if (!/^vmax:\/\/join\/[a-z0-9]{4}-[a-z0-9]{4}\?/i.test(invite)) return null;
   try {
     const endpoint = new URL(new URL(invite).searchParams.get("sig") ?? "");
     return endpoint.protocol === "ws:" || endpoint.protocol === "wss:" ? invite : null;

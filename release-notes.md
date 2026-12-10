@@ -1,3 +1,17 @@
+## VmaX 6.0.12
+
+Focus: no more "seizure" picture on bad internet, lower ping on mobile networks, safer public relays.
+
+- **Keyframe storm fixed:** one lost frame used to start a loop of full-picture refreshes (about 3 a second on a 5G link), so the picture kept jumping. Now the viewer waits one round trip before asking again, the host doesn't start a second refresh while one is still on its way, frames queued behind a refresh are no longer thrown away, and a refresh is never cut off halfway. The browser viewer, Windows viewer and phone all got this fix.
+- **No broken frames on screen:** after a lost frame, the viewer no longer decodes frames that depend on it, so you see a short pause instead of smeared blocks.
+- **Bitrate follows your connection:** the host can now drop below 10 Mbps when the link is congested, ignores normal mobile jitter, and climbs back quickly afterwards instead of staying blurry for a minute.
+- **Direct connection behind mobile-carrier NAT:** when the viewer is on 5G/4G, the host now learns the viewer's real address from its probes, so more sessions use the fast direct path instead of a slower relay.
+- **No more stuck keys:** key and button releases are no longer lost or applied out of order, so keys don't stay held down on the host.
+- **Smoother host:** the host encodes as soon as a new frame is captured instead of on its own timer, and no longer drops to 30 FPS after two brief hiccups.
+- **Safer public relays:** relays no longer list room codes anyone can join, and a relay keeps running after a single failed connection.
+- **Relay sessions survive:** a session that moved from the relay to a direct path no longer ends on a short gap after the relay closed.
+- **Fixes:** the QR scanner now accepts invites from Auto mode; presets no longer switch you to the older connection path; a dropped viewer rejoins automatically; the screen keeps working after a graphics reset; the mouse pointer is drawn into the hardware-encoded stream.
+
 ## VmaX 6.0.11
 
 Focus: smooth 60 FPS over the internet, safer joining by code.

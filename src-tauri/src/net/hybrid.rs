@@ -41,6 +41,8 @@ const INVITE_PATH: &str = "/auto";
 const PLI_INTERVAL: Duration = Duration::from_millis(200);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const BUFFER: usize = 32;
+// A lasting base-RTT rise (cell handover, route change) must not read as congestion forever.
+const RTT_WINDOW: Duration = Duration::from_secs(10);
 
 type Events = mpsc::UnboundedSender<NetworkEvent>;
 type Telemetry = Arc<Mutex<NetworkTelemetry>>;
@@ -118,6 +120,7 @@ struct Player {
     codecs: Vec<VideoCodec>,
     remote_loss: f64,
     min_rtt: Option<Duration>,
+    rtt_window: Option<(Duration, Instant)>,
     last_relative_motion: Option<u64>,
     display: Option<crate::handshake::ClientDisplay>,
 }
@@ -344,6 +347,7 @@ impl Room {
                 codecs,
                 remote_loss: 0.0,
                 min_rtt: None,
+                rtt_window: None,
                 last_relative_motion: None,
                 display: None,
             });
@@ -356,14 +360,16 @@ impl Room {
             _permit: permit,
         };
         let region = self.region.as_ref().filter(|_| hello.regional);
-        let admission = region.map(|room| Admission {
-            endpoint: room.url.to_string(),
-            room: room.code.clone(),
-            pair: rand::rng()
-                .sample_iter(Alphanumeric)
-                .take(32)
-                .map(char::from)
-                .collect(),
+        let admission = region.and_then(|room| {
+            Some(Admission {
+                endpoint: room.url.to_string(),
+                room: room.code()?,
+                pair: rand::rng()
+                    .sample_iter(Alphanumeric)
+                    .take(32)
+                    .map(char::from)
+                    .collect(),
+            })
         });
         let welcome = Welcome {
             slot: index,
@@ -466,7 +472,7 @@ impl Room {
                         let mut path = link.path();
                         path.loss = path.loss.max(player.remote_loss);
                         if !path.rtt.is_zero() {
-                            player.min_rtt = Some(player.min_rtt.map_or(path.rtt, |min| min.min(path.rtt)));
+                            track_min_rtt(&mut player.min_rtt, &mut player.rtt_window, path.rtt, Instant::now());
                         }
                         player.path = Some(path);
                     }
@@ -600,6 +606,17 @@ impl Room {
     }
 }
 
+/// Keeps the lowest RTT of the last one or two windows as the congestion baseline.
+fn track_min_rtt(min: &mut Option<Duration>, window: &mut Option<(Duration, Instant)>, rtt: Duration, now: Instant) {
+    *min = Some(min.map_or(rtt, |min| min.min(rtt)));
+    let (low, start) = window.get_or_insert((rtt, now));
+    *low = (*low).min(rtt);
+    if now.duration_since(*start) >= RTT_WINDOW {
+        *min = Some(*low);
+        *window = Some((rtt, now));
+    }
+}
+
 fn supported_codecs(offered: Vec<VideoCodec>) -> Vec<VideoCodec> {
     let mut codecs = Vec::with_capacity(2);
     if offered.contains(&VideoCodec::Hevc) {
@@ -668,7 +685,7 @@ pub(crate) async fn run_host(
     } else {
         None
     };
-    let code = region.as_ref().map(|room| room.code.clone());
+    let code = region.as_ref().and_then(|room| room.code());
     {
         let mut snapshot = telemetry.lock().await;
         snapshot.invite_uri = Some(invite.to_string());
@@ -736,6 +753,10 @@ pub(crate) async fn run_host(
                     let mut snapshot = telemetry.lock().await;
                     snapshot.active_players = count as u8;
                     snapshot.target_bitrate_bps = rate;
+                    if let Some(region) = &room.region {
+                        // The regional room re-registers under a new code after its socket drops.
+                        snapshot.room_code = region.code();
+                    }
                     report_path(&mut snapshot, path);
                 }
                 if count > 0 && (previous_codecs != codecs || previous_display != display) {
@@ -1056,6 +1077,20 @@ mod tests {
     use crate::network::{
         SessionHandle, TransportProtocol, start_client_session, start_host_session,
     };
+
+    #[test]
+    fn min_rtt_follows_a_lasting_base_rtt_rise_after_the_window() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let (mut min, mut window) = (None, None);
+        track_min_rtt(&mut min, &mut window, ms(18), start);
+        track_min_rtt(&mut min, &mut window, ms(50), start + ms(200));
+        assert_eq!(min, Some(ms(18)));
+        // The first window still held the old path; the second holds only the new one.
+        track_min_rtt(&mut min, &mut window, ms(50), start + RTT_WINDOW);
+        track_min_rtt(&mut min, &mut window, ms(52), start + RTT_WINDOW * 2);
+        assert_eq!(min, Some(ms(50)));
+    }
 
     fn config(relay_only: bool) -> NetworkConfig {
         NetworkConfig {

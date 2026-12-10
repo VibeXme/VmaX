@@ -7,7 +7,7 @@ use iroh::endpoint::Connection;
 use ring::aead::{self, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use serde::{Serialize, de::DeserializeOwned};
 use std::time::Duration;
-use tokio::{net::TcpStream, task::JoinHandle, time::timeout};
+use tokio::{net::TcpStream, sync::watch, task::JoinHandle, time::timeout};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{Message, protocol::WebSocketConfig},
@@ -17,6 +17,9 @@ use url::Url;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const TIMEOUT: Duration = Duration::from_secs(5);
 const LABEL: &[u8] = b"vmax/regional-signal/1";
+// The server pings every 15 s and drops the room after 45 s of silence.
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(50);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 pub(crate) fn endpoint(input: &str) -> Option<Url> {
     let url = Url::parse(input.trim()).ok()?;
@@ -83,9 +86,43 @@ pub(crate) async fn probe(url: &Url) -> Result<()> {
 
 pub(crate) struct Room {
     pub(crate) url: Url,
-    pub(crate) code: String,
-    lease: String,
+    /// The live (code, lease); None while the host re-registers after a dropped socket.
+    current: watch::Receiver<Option<(String, String)>>,
     heartbeat: JoinHandle<()>,
+}
+
+async fn register(url: &Url, host_token: &str, invite: &str) -> Result<(Socket, (String, String))> {
+    let (ws, Reply::Registered { room, lease }) = connect(
+        url,
+        Request::Register {
+            host_token: host_token.to_owned(),
+            invite: invite.to_owned(),
+        },
+    )
+    .await?
+    else {
+        bail!("Regional signaling did not register the room");
+    };
+    ensure!(
+        is_code(&room) && lease.len() == 32,
+        "Invalid regional room response"
+    );
+    Ok((ws, (room, lease)))
+}
+
+/// Answers the server's lease pings until the socket ends or goes silent.
+async fn serve(ws: &mut Socket) {
+    while let Ok(Some(Ok(message))) = timeout(HEARTBEAT_TIMEOUT, ws.next()).await {
+        match message {
+            Message::Ping(payload) => {
+                if ws.send(Message::Pong(payload)).await.is_err() {
+                    break;
+                }
+            }
+            Message::Pong(_) => {}
+            _ => break,
+        }
+    }
 }
 
 impl Room {
@@ -94,45 +131,50 @@ impl Room {
             .ok()
             .filter(|token| !token.is_empty())
             .context("Set VMAX_REGIONAL_HOST_TOKEN on the computer that hosts regional sessions")?;
-        let (mut ws, Reply::Registered { room, lease }) =
-            connect(&url, Request::Register { host_token, invite }).await?
-        else {
-            bail!("Regional signaling did not register the room");
-        };
-        ensure!(
-            is_code(&room) && lease.len() == 32,
-            "Invalid regional room response"
-        );
+        let (mut ws, registered) = register(&url, &host_token, &invite).await?;
+        let (live, current) = watch::channel(Some(registered));
+        let task_url = url.clone();
+        // The server forgets the room when its socket ends, so register again under a new code.
         let heartbeat = tokio::spawn(async move {
-            while let Some(Ok(message)) = ws.next().await {
-                match message {
-                    Message::Ping(payload) => {
-                        if ws.send(Message::Pong(payload)).await.is_err() {
+            loop {
+                serve(&mut ws).await;
+                live.send_replace(None);
+                let mut backoff = Duration::from_secs(1);
+                loop {
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    match register(&task_url, &host_token, &invite).await {
+                        Ok((socket, registered)) => {
+                            ws = socket;
+                            live.send_replace(Some(registered));
                             break;
                         }
+                        Err(error) => tracing::debug!(%error, "Regional room re-registration failed"),
                     }
-                    Message::Pong(_) => {}
-                    _ => break,
                 }
             }
         });
         Ok(Self {
             url,
-            code: room,
-            lease,
+            current,
             heartbeat,
         })
     }
 
+    pub(crate) fn code(&self) -> Option<String> {
+        self.current.borrow().as_ref().map(|(code, _)| code.clone())
+    }
+
     pub(crate) async fn pair(&self, carrier: &Connection, pair: String) -> Result<Exchange> {
+        let (room, lease) = self
+            .current
+            .borrow()
+            .clone()
+            .context("Regional room is re-registering")?;
         Exchange::open(
             &self.url,
             carrier,
-            Request::PairHost {
-                room: self.code.clone(),
-                lease: self.lease.clone(),
-                pair,
-            },
+            Request::PairHost { room, lease, pair },
             true,
         )
         .await

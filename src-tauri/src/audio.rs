@@ -246,6 +246,8 @@ pub struct AudioPlaybackHandle {
     thread: Option<std::thread::JoinHandle<()>>,
     target_rate: u32,
     target_channels: u16,
+    /// Resampler state and the seq it last consumed.
+    resampler: Mutex<(CubicResampler, Option<u32>)>,
 }
 
 impl AudioPlaybackHandle {
@@ -268,8 +270,18 @@ impl AudioPlaybackHandle {
             return;
         }
         let remixed = remix_channels(&samples, channels, target_ch);
-        let resampled =
-            resample_cubic_interleaved(&remixed, RNNOISE_SAMPLE_RATE, self.target_rate, target_ch);
+        let resampled = {
+            let Ok(mut state) = self.resampler.lock() else {
+                return;
+            };
+            let (resampler, last_seq) = &mut *state;
+            // Only stitch consecutive packets; a gap or reordering restarts the phase.
+            if last_seq.is_none_or(|seq| seq.wrapping_add(1) != pkt.header.seq) {
+                *resampler = CubicResampler::default();
+            }
+            *last_seq = Some(pkt.header.seq);
+            resampler.process(&remixed, RNNOISE_SAMPLE_RATE, self.target_rate, target_ch)
+        };
 
         let Ok(mut guard) = self.ring.lock() else {
             return;
@@ -357,52 +369,51 @@ fn remix_channels(input: &[f32], src_ch: usize, dst_ch: usize) -> Vec<f32> {
 
 /// 4-point Catmull-Rom cubic interpolator: avoids the metallic aliasing distortion
 /// produced by linear interpolation when converting 44.1 kHz <-> 48 kHz audio.
-fn resample_cubic_interleaved(
-    input: &[f32],
-    src_rate: u32,
-    dst_rate: u32,
-    channels: usize,
-) -> Vec<f32> {
-    if src_rate == dst_rate || input.is_empty() || channels == 0 {
-        return input.to_vec();
-    }
-    let src_frames = input.len() / channels;
-    if src_frames < 4 {
-        return input.to_vec();
-    }
-    let dst_frames = ((src_frames as f64) * (dst_rate as f64 / src_rate as f64))
-        .round()
-        .max(1.0) as usize;
-    let mut out = Vec::with_capacity(dst_frames * channels);
-    let ratio = (src_frames - 1) as f64 / (dst_frames.saturating_sub(1).max(1)) as f64;
+/// Keeps its phase and the last input frames across calls: resampling each 5 ms packet
+/// on its own put a phase step at every boundary and rounded 220.5 output frames up to 221.
+#[derive(Default)]
+struct CubicResampler {
+    pos: f64,
+    tail: Vec<f32>,
+}
 
-    for i in 0..dst_frames {
-        let pos = (i as f64) * ratio;
-        let idx = (pos.floor() as usize).min(src_frames - 2);
-        let t = (pos - idx as f64) as f32;
-        let t2 = t * t;
-        let t3 = t2 * t;
-
-        let i0 = idx.saturating_sub(1);
-        let i1 = idx;
-        let i2 = (idx + 1).min(src_frames - 1);
-        let i3 = (idx + 2).min(src_frames - 1);
-
-        for ch in 0..channels {
-            let p0 = input[i0 * channels + ch];
-            let p1 = input[i1 * channels + ch];
-            let p2 = input[i2 * channels + ch];
-            let p3 = input[i3 * channels + ch];
-
-            let sample = 0.5
-                * ((2.0 * p1)
-                    + (-p0 + p2) * t
-                    + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
-                    + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
-            out.push(sample.clamp(-1.0, 1.0));
+impl CubicResampler {
+    fn process(&mut self, input: &[f32], src_rate: u32, dst_rate: u32, channels: usize) -> Vec<f32> {
+        if src_rate == dst_rate || dst_rate == 0 || channels == 0 {
+            return input.to_vec();
         }
+        self.tail.extend_from_slice(input);
+        let frames = self.tail.len() / channels;
+        let step = f64::from(src_rate) / f64::from(dst_rate);
+        let mut out = Vec::with_capacity((input.len() as f64 / step) as usize + 2 * channels);
+        let mut pos = self.pos;
+        while (pos as usize) + 2 < frames {
+            let idx = pos as usize;
+            let t = (pos - idx as f64) as f32;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let i0 = idx.saturating_sub(1);
+            for ch in 0..channels {
+                let p0 = self.tail[i0 * channels + ch];
+                let p1 = self.tail[idx * channels + ch];
+                let p2 = self.tail[(idx + 1) * channels + ch];
+                let p3 = self.tail[(idx + 2) * channels + ch];
+
+                let sample = 0.5
+                    * ((2.0 * p1)
+                        + (-p0 + p2) * t
+                        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+                        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
+                out.push(sample.clamp(-1.0, 1.0));
+            }
+            pos += step;
+        }
+        // Keep one frame before the read position as the next call's p0.
+        let consumed = (pos as usize).saturating_sub(1).min(frames);
+        self.tail.drain(..consumed * channels);
+        self.pos = pos - consumed as f64;
+        out
     }
-    out
 }
 
 #[derive(Serialize)]
@@ -820,6 +831,7 @@ pub fn start_client_audio_playback() -> Result<AudioPlaybackHandle, String> {
             thread: Some(thread),
             target_rate,
             target_channels,
+            resampler: Mutex::new((CubicResampler::default(), None)),
         }),
         Ok(Err(e)) => {
             stop_flag.store(true, Ordering::Relaxed);
@@ -844,6 +856,7 @@ struct HostAudioProcessor {
     channel_queues: Vec<VecDeque<f32>>,
     in_scratch: Vec<f32>,
     out_scratch: Vec<f32>,
+    resampler: CubicResampler,
 }
 
 impl HostAudioProcessor {
@@ -864,6 +877,7 @@ impl HostAudioProcessor {
             channel_queues: (0..ch).map(|_| VecDeque::with_capacity(4096)).collect(),
             in_scratch: vec![0.0; RNNOISE_FRAME_LEN],
             out_scratch: vec![0.0; RNNOISE_FRAME_LEN],
+            resampler: CubicResampler::default(),
         }
     }
 
@@ -875,7 +889,7 @@ impl HostAudioProcessor {
         audio_tx: &mpsc::Sender<AudioPacket>,
     ) {
         let remixed = remix_channels(interleaved, self.src_channels, self.dst_channels);
-        let at_48k = resample_cubic_interleaved(
+        let at_48k = self.resampler.process(
             &remixed,
             self.src_rate,
             RNNOISE_SAMPLE_RATE,
@@ -996,6 +1010,27 @@ mod tests {
         buffer.push(31, vec![1.0; 4], 24);
         buffer.render(&mut out, 4, 2);
         assert_eq!(out, [1.0; 4]);
+    }
+
+    #[test]
+    fn packetwise_resampling_is_continuous_and_rate_exact() {
+        let mut resampler = CubicResampler::default();
+        let tone = |n: f64| (2.0 * std::f64::consts::PI * 1_000.0 * n / 48_000.0).sin() as f32;
+        let mut out = Vec::new();
+        for packet in 0..200usize {
+            let input: Vec<f32> = (0..240)
+                .flat_map(|i| [tone((packet * 240 + i) as f64); 2])
+                .collect();
+            out.extend(resampler.process(&input, 48_000, 44_100, 2));
+        }
+        let frames = out.len() / 2;
+        // 1 s of input is 44_100 output frames, minus the two held back for the next call.
+        assert!((44_096..=44_100).contains(&frames), "got {frames}");
+        let step = 48_000.0 / 44_100.0;
+        for (k, frame) in out.chunks_exact(2).enumerate() {
+            let expected = tone(k as f64 * step);
+            assert!((frame[0] - expected).abs() < 0.002, "frame {k}: {} vs {expected}", frame[0]);
+        }
     }
 
     #[test]

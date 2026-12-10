@@ -254,6 +254,8 @@ impl FeedbackBuilder {
             self.last_intact_frame_id = frame_id;
         } else if frame_id > self.last_intact_frame_id {
             self.note_missing(self.last_intact_frame_id.wrapping_add(1));
+            // The loss is reported via NACK/FRAME_DAMAGED; freezing here made the host's gap grow until it forced an IDR.
+            self.last_intact_frame_id = frame_id;
         }
     }
 
@@ -567,7 +569,8 @@ impl AckLossTracker {
 
 struct ThroughputEstimator {
     last_bytes: Option<u64>,
-    last_at: Option<Instant>,
+    /// Client clock (`client_ts_us`) of the window start, so feedback-path jitter does not skew the rate.
+    last_at: Option<u64>,
     bps: u64,
 }
 
@@ -580,16 +583,20 @@ impl ThroughputEstimator {
         }
     }
 
-    fn observe(&mut self, total_bytes: u64, now: Instant) {
+    fn observe(&mut self, total_bytes: u64, client_ts_us: u64) {
         let (Some(prev), Some(at)) = (self.last_bytes, self.last_at) else {
             self.last_bytes = Some(total_bytes);
-            self.last_at = Some(now);
+            self.last_at = Some(client_ts_us);
             return;
         };
-        let dt = now.saturating_duration_since(at).as_secs_f64();
-        if dt < 0.001 || total_bytes < prev {
+        if total_bytes < prev || client_ts_us < at {
             self.last_bytes = Some(total_bytes);
-            self.last_at = Some(now);
+            self.last_at = Some(client_ts_us);
+            return;
+        }
+        // 10 ms reports catch 0 or 2 frames each, and the fast-attack filter then settles far below the real rate.
+        let dt = (client_ts_us - at) as f64 / 1_000_000.0;
+        if dt < 0.1 {
             return;
         }
         let sample = ((total_bytes - prev) as f64 * 8.0 / dt) as u64;
@@ -604,7 +611,7 @@ impl ThroughputEstimator {
             }
         };
         self.last_bytes = Some(total_bytes);
-        self.last_at = Some(now);
+        self.last_at = Some(client_ts_us);
     }
 
     fn bps(&self) -> u64 {
@@ -673,6 +680,8 @@ pub struct GccController {
     probe_ceiling_bps: Option<u32>,
     /// Consecutive clean ticks spent above `probe_ceiling_bps`.
     ceiling_clean_ticks: u32,
+    /// Last cut of the current congestion episode; cleared by any increase.
+    last_cut_at: Option<Instant>,
 }
 
 /// Network sensitivity profile for the delay gradient.
@@ -723,6 +732,7 @@ impl GccController {
             min_rtt_us: u32::MAX,
             probe_ceiling_bps: None,
             ceiling_clean_ticks: 0,
+            last_cut_at: None,
         }
     }
 
@@ -762,7 +772,8 @@ impl GccController {
             self.min_rtt_us = self.min_rtt_us.min(packet.rtt_us);
         }
 
-        self.throughput.observe(packet.recv_video_bytes, now);
+        self.throughput
+            .observe(packet.recv_video_bytes, packet.client_ts_us);
 
         // Reconstruct consecutive (send, arrival) pairs from the last samples.
         let mut pairs: Vec<(u64, u64)> = Vec::with_capacity(packet.sample_count as usize);
@@ -821,7 +832,11 @@ impl GccController {
                 format!("loss backoff: media={loss}‰ ack={ack_loss}‰"),
             )
         } else if has_samples
-            && (delay_state == DelayState::Overusing || self.delay.queue_growth_us() >= 4_000.0)
+            && (delay_state == DelayState::Overusing
+                // A single late sample on a jittery (5G) link is not a queue: scale with jitter and need a rising trend.
+                || (self.delay.queue_growth_us()
+                    >= 4_000f64.max(3.0 * f64::from(packet.recv_jitter_us))
+                    && self.delay.trend_ms_per_s() > 0.0))
         {
             let throughput_cap = if throughput_bps > 0 {
                 (throughput_bps as f64 * 0.90) as u32
@@ -854,6 +869,8 @@ impl GccController {
             });
             if can_increase && has_samples && loss < 5 && self.delay.trend_ms_per_s() <= 0.0 {
                 self.last_increase = Some(now);
+                // A cut after a ramp hit the real capacity again: let it lower the mark.
+                self.last_cut_at = None;
                 // Two-speed ramp.  Below the remembered ceiling the link has
                 // already carried this rate, so climb multiplicatively and get
                 // the picture back fast; above it, probe carefully.  The old
@@ -919,10 +936,17 @@ impl GccController {
             state,
             CongestionState::SevereCongestion | CongestionState::MildCongestion
         ) {
-            let ceiling = self
-                .probe_ceiling_bps
-                .map_or(pre_cut_bps, |known| known.min(pre_cut_bps));
-            self.probe_ceiling_bps = Some(ceiling.max(self.min_bps));
+            // Only the first cut of an episode marks the ceiling: a cascade must not leave it at the bottom rate.
+            let new_episode = self
+                .last_cut_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(2));
+            if new_episode {
+                let ceiling = self
+                    .probe_ceiling_bps
+                    .map_or(pre_cut_bps, |known| known.min(pre_cut_bps));
+                self.probe_ceiling_bps = Some(ceiling.max(self.min_bps));
+            }
+            self.last_cut_at = Some(now);
             self.ceiling_clean_ticks = 0;
             // The delay samples that produced this cut describe the rate we
             // just left behind.  Keeping them would let the same evidence
@@ -1339,5 +1363,83 @@ mod tests {
             Some(10_000_000),
             "a cut above the mark must leave the mark alone"
         );
+    }
+
+    #[test]
+    fn one_lost_frame_does_not_freeze_last_intact() {
+        let t0 = Instant::now();
+        let mut builder = FeedbackBuilder::new(t0);
+        for frame in 1..=6 {
+            builder.on_video_datagram(frame, 0, 0, t0, 1000, false);
+        }
+        builder.note_completed_video(1, true);
+        builder.note_completed_video(2, false);
+        // Frame 3 is lost beyond FEC.
+        builder.note_completed_video(4, false);
+        let report = builder.build(t0 + Duration::from_millis(11)).expect("report");
+        assert_eq!(report.last_intact_frame_id, 4);
+        assert_ne!(report.flags & FLAG_FRAME_DAMAGED, 0);
+        builder.note_completed_video(5, false);
+        builder.note_completed_video(6, false);
+        let report = builder.build(t0 + Duration::from_millis(22)).expect("report");
+        assert_eq!(report.last_intact_frame_id, 6);
+        assert_eq!(report.nack_bitmap, 0);
+    }
+
+    #[test]
+    fn throughput_matches_the_real_rate_with_bursty_frames() {
+        // 20 Mbps at 60 fps, each frame arriving as one burst, reported every 10 ms.
+        let mut estimator = ThroughputEstimator::new();
+        let frame_bytes = 20_000_000 / 8 / 60;
+        for report in 0..300u64 {
+            let ts_us = report * 10_000;
+            estimator.observe(ts_us / 16_667 * frame_bytes, ts_us);
+        }
+        let bps = estimator.bps();
+        assert!(
+            (17_000_000..=22_000_000).contains(&bps),
+            "estimate must track 20 Mbps, got {bps}"
+        );
+    }
+
+    #[test]
+    fn flat_jitter_does_not_cut() {
+        let origin = Instant::now();
+        let mut controller = GccController::new(20_000_000, 80_000_000);
+        // Flat average delay, every other frame 6 ms late: no queue at all.
+        let offsets_us = [0i64, 6_000];
+        for i in 0..125u32 {
+            let send_us = 1_000_000u64 + u64::from(i) * 16_000;
+            controller.record_sent(i, 0, false, 1180, origin + Duration::from_micros(send_us));
+            let mut packet = FeedbackPacket::new(i, send_us);
+            packet.recv_jitter_us = 6_000;
+            packet.sample_count = 1;
+            packet.samples[0] = ArrivalSample {
+                frame_id: i,
+                chunk_idx: 0,
+                flags: 0,
+                arrival_ts_us: (send_us as i64 + 10_000 + offsets_us[i as usize % 2]) as u64,
+            };
+            let decision = controller.on_feedback_at(&packet, origin + Duration::from_micros(send_us));
+            // Once the 20-sample trend window is full; the old 4 ms backstop cut every 300 ms here.
+            assert!(
+                i < 40 || decision.state != CongestionState::SevereCongestion,
+                "jitter alone cut the rate on report {i}: {}",
+                decision.reason
+            );
+        }
+    }
+
+    #[test]
+    fn a_loss_cascade_keeps_the_mark_at_the_rate_before_it() {
+        let origin = Instant::now();
+        let mut controller = GccController::new(20_000_000, 80_000_000);
+        for seq in 0..8u32 {
+            let mut packet = FeedbackPacket::new(seq, u64::from(seq) * 600_000);
+            packet.loss_permille = 60;
+            controller.on_feedback_at(&packet, origin + Duration::from_millis(u64::from(seq) * 600));
+        }
+        assert!(controller.current_bitrate_bps() < 5_000_000);
+        assert_eq!(controller.probe_ceiling_bps, Some(20_000_000));
     }
 }

@@ -7,8 +7,9 @@
 //! single atomic hold value.
 //!
 //! Design target:
-//! * 1 ms hold on a clean LAN (one display frame is never "buffered").
-//! * Up to 15 ms hold on a jittery 4G/5G path.
+//! * Frames go to the decoder as soon as they are in sequence.  A hold from
+//!   each frame's own arrival only delayed bursts without smoothing them, so
+//!   the hold estimate is now reported for statistics only.
 //! * If a newer complete frame is available, the older one is dropped
 //!   immediately.  A deep queue is always worse than a dropped stale frame.
 
@@ -23,8 +24,11 @@ use std::time::{Duration, Instant};
 pub const MIN_HOLD: Duration = Duration::from_millis(2);
 pub const MAX_HOLD: Duration = Duration::from_millis(14);
 pub const JITTER_WINDOW: usize = 100;
-/// If a held frame is this far past its due time, emit it rather than freeze.
+/// Stats only: a frame emitted this long after arrival counts as forced_late (the decoder thread fell behind).
 pub const MAX_LATE_GRACE: Duration = Duration::from_millis(33);
+/// Re-ask for a lost keyframe at most this often: longer than a 5G round trip
+/// plus IDR pacing, so a retry does not duplicate an IDR already in flight.
+const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
 
 /// One reassembled access unit waiting for the decoder.
 #[derive(Debug, Clone)]
@@ -259,6 +263,7 @@ pub struct JitterConsumer {
     needs_keyframe: bool,
     awaiting_keyframe: bool,
     last_emitted: Option<u32>,
+    last_keyframe_request: Option<Instant>,
 }
 
 impl JitterProducer {
@@ -288,6 +293,7 @@ impl JitterProducer {
             needs_keyframe: false,
             awaiting_keyframe: true,
             last_emitted: None,
+            last_keyframe_request: None,
         };
         (producer, consumer)
     }
@@ -386,7 +392,13 @@ impl JitterConsumer {
                 .last_emitted
                 .is_some_and(|last| last.wrapping_add(1) != frame.frame_id);
             if !frame.is_keyframe && (gap || self.awaiting_keyframe) {
-                if !self.awaiting_keyframe || self.last_emitted.is_none() {
+                // Re-ask while waiting: a single request can be rate-limited away downstream.
+                if !self.awaiting_keyframe
+                    || self.last_emitted.is_none()
+                    || self
+                        .last_keyframe_request
+                        .is_none_or(|t| now.saturating_duration_since(t) >= KEYFRAME_RETRY)
+                {
                     self.needs_keyframe = true;
                 }
                 self.awaiting_keyframe = true;
@@ -395,15 +407,13 @@ impl JitterConsumer {
                 continue;
             }
             let hold = Duration::from_micros(u64::from(self.hold_us.load(Ordering::Relaxed)));
-            if now < frame.arrival + hold {
-                return None;
-            }
             if now.saturating_duration_since(frame.arrival) >= hold + MAX_LATE_GRACE {
                 self.stats.forced_late.fetch_add(1, Ordering::Relaxed);
             }
             self.last_emitted = Some(frame.frame_id);
             self.awaiting_keyframe = false;
             self.needs_keyframe = false;
+            self.last_keyframe_request = None;
             self.stats.emitted.fetch_add(1, Ordering::Relaxed);
             return queue.pop_front().map(|queued| queued.frame);
         }
@@ -416,20 +426,21 @@ impl JitterConsumer {
     }
 
     pub fn take_keyframe_request(&mut self) -> bool {
-        std::mem::take(&mut self.needs_keyframe)
+        let requested = std::mem::take(&mut self.needs_keyframe);
+        if requested {
+            self.last_keyframe_request = Some(Instant::now());
+        }
+        requested
     }
 
     pub fn hold_delay(&self) -> Duration {
         Duration::from_micros(u64::from(self.hold_us.load(Ordering::Relaxed)))
     }
 
-    /// Instant at which the pending frame becomes due.  The decoder thread
-    /// sleeps exactly this long instead of polling every millisecond.
+    /// Instant at which the pending frame becomes due (frames are not held).
     pub fn pending_due(&self) -> Option<Instant> {
         let queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
-        let frame = queue.front()?;
-        let hold_us = u64::from(self.hold_us.load(Ordering::Relaxed));
-        Some(frame.frame.arrival + Duration::from_micros(hold_us))
+        queue.front().map(|queued| queued.frame.arrival)
     }
 
     pub fn has_pending(&self) -> bool {
@@ -442,6 +453,7 @@ impl JitterConsumer {
         self.awaiting_keyframe = true;
         self.needs_keyframe = false;
         self.last_emitted = None;
+        self.last_keyframe_request = None;
         self.queue.lock().unwrap_or_else(|error| error.into_inner()).clear();
     }
 
@@ -596,12 +608,27 @@ mod tests {
     }
 
     #[test]
-    fn consumer_does_not_emit_before_the_hold_deadline() {
+    fn consumer_emits_without_a_hold_delay() {
         let t0 = Instant::now();
         let (mut producer, mut consumer) = JitterProducer::new(t0, 8);
         assert!(producer.push(frame(1, t0, true)));
-        assert!(consumer.next(t0 + Duration::from_micros(100)).is_none());
-        assert!(consumer.next(t0 + Duration::from_millis(2)).is_some());
+        assert!(consumer.next(t0).is_some());
+    }
+
+    #[test]
+    fn rejected_frame_re_requests_a_keyframe_after_the_retry_interval() {
+        let t0 = Instant::now();
+        let (mut producer, mut consumer) = JitterProducer::new(t0, 8);
+        assert!(producer.push(frame(1, t0, true)));
+        assert_eq!(consumer.next(t0).unwrap().frame_id, 1);
+        consumer.decoder_rejected_frame();
+        assert!(consumer.take_keyframe_request());
+        assert!(producer.push(frame(2, t0, false)));
+        assert!(consumer.next(t0 + Duration::from_millis(100)).is_none());
+        assert!(!consumer.take_keyframe_request());
+        assert!(producer.push(frame(3, t0, false)));
+        assert!(consumer.next(t0 + Duration::from_millis(600)).is_none());
+        assert!(consumer.take_keyframe_request());
     }
 
     #[test]

@@ -14,6 +14,7 @@ const CLOUDFLARE_TIMEOUT: Duration = Duration::from_secs(2);
 const CLOUDFLARE_TTL_SECONDS: u32 = 86_400;
 const MAX_CREDENTIAL_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_TURN_ENDPOINTS: usize = 4;
+const TURN_SEND_QUEUE: usize = 256;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -264,7 +265,7 @@ impl TurnRelay {
         relay.client.listen().await.map_err(io::Error::other)?;
         let allocation = relay.client.allocate().await.map_err(io::Error::other)?;
         allocation.local_addr().map_err(io::Error::other)?;
-        relay.allocation = Some(Arc::new(allocation));
+        relay.allocation = Some(Arc::new(QueuedSend::new(Arc::new(allocation))));
         Ok(relay)
     }
 
@@ -274,6 +275,61 @@ impl TurnRelay {
 
     pub(crate) fn local_addr(&self) -> Option<SocketAddr> {
         self.allocation.as_ref()?.local_addr().ok()
+    }
+}
+
+/// Relayed sends go through a bounded queue so a TLS/TCP stall or a TURN permission round trip
+/// never blocks the caller's media pump; a full queue drops the packet like a lossy link.
+struct QueuedSend {
+    inner: Arc<dyn Conn + Send + Sync>,
+    queue: tokio::sync::mpsc::Sender<(Vec<u8>, SocketAddr)>,
+}
+
+impl QueuedSend {
+    fn new(inner: Arc<dyn Conn + Send + Sync>) -> Self {
+        let (queue, mut pending) =
+            tokio::sync::mpsc::channel::<(Vec<u8>, SocketAddr)>(TURN_SEND_QUEUE);
+        let conn = Arc::clone(&inner);
+        tokio::spawn(async move {
+            while let Some((packet, target)) = pending.recv().await {
+                let _ = conn.send_to(&packet, target).await;
+            }
+        });
+        Self { inner, queue }
+    }
+}
+
+#[async_trait::async_trait]
+impl Conn for QueuedSend {
+    async fn connect(&self, addr: SocketAddr) -> webrtc_util::Result<()> {
+        self.inner.connect(addr).await
+    }
+    async fn recv(&self, buf: &mut [u8]) -> webrtc_util::Result<usize> {
+        self.inner.recv(buf).await
+    }
+    async fn recv_from(&self, buf: &mut [u8]) -> webrtc_util::Result<(usize, SocketAddr)> {
+        self.inner.recv_from(buf).await
+    }
+    async fn send(&self, buf: &[u8]) -> webrtc_util::Result<usize> {
+        self.inner.send(buf).await
+    }
+    async fn send_to(&self, buf: &[u8], target: SocketAddr) -> webrtc_util::Result<usize> {
+        self.queue
+            .try_send((buf.to_vec(), target))
+            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "TURN send queue full"))?;
+        Ok(buf.len())
+    }
+    fn local_addr(&self) -> webrtc_util::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        self.inner.remote_addr()
+    }
+    async fn close(&self) -> webrtc_util::Result<()> {
+        self.inner.close().await
+    }
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
     }
 }
 
@@ -327,6 +383,36 @@ pub(crate) fn is_public_peer(addr: SocketAddr) -> bool {
 mod tests {
     use super::*;
     use crate::relay_upgrade::{RelayUpgrade, UdpRoutes};
+
+    #[tokio::test]
+    async fn queued_turn_send_never_waits_for_a_stalled_connection() {
+        struct Stalled;
+        #[async_trait::async_trait]
+        impl Conn for Stalled {
+            async fn connect(&self, _: SocketAddr) -> webrtc_util::Result<()> { Ok(()) }
+            async fn recv(&self, _: &mut [u8]) -> webrtc_util::Result<usize> { std::future::pending().await }
+            async fn recv_from(&self, _: &mut [u8]) -> webrtc_util::Result<(usize, SocketAddr)> { std::future::pending().await }
+            async fn send(&self, _: &[u8]) -> webrtc_util::Result<usize> { std::future::pending().await }
+            async fn send_to(&self, _: &[u8], _: SocketAddr) -> webrtc_util::Result<usize> { std::future::pending().await }
+            fn local_addr(&self) -> webrtc_util::Result<SocketAddr> { Ok(([127, 0, 0, 1], 1).into()) }
+            fn remote_addr(&self) -> Option<SocketAddr> { None }
+            async fn close(&self) -> webrtc_util::Result<()> { Ok(()) }
+            fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) { self }
+        }
+        let conn = QueuedSend::new(Arc::new(Stalled));
+        let target = ([192, 0, 2, 1], 3478).into();
+        let results = timeout(Duration::from_secs(1), async {
+            let mut results = Vec::new();
+            for _ in 0..TURN_SEND_QUEUE + 2 {
+                results.push(conn.send_to(b"media", target).await.is_ok());
+            }
+            results
+        })
+        .await
+        .expect("a stalled TURN connection must not block senders");
+        assert!(results[0]);
+        assert!(!results[TURN_SEND_QUEUE + 1]);
+    }
 
     #[tokio::test]
     async fn test_turn_rejects_unsupported_addresses_before_touching_the_network() {

@@ -36,6 +36,8 @@ const CONTROL: &str = "vmax-control";
 const MOTION: &str = "vmax-motion";
 const EXT_ID: u8 = 9;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(9);
+// One recovered loss releases every frame held behind it in a single drain.
+const PENDING_FRAMES: usize = 8;
 
 pub(super) struct RtcLink {
     rtc: Rtc,
@@ -52,7 +54,7 @@ pub(super) struct RtcLink {
     control: Option<DataChannel>,
     motion: Option<DataChannel>,
     queue: VecDeque<Incoming>,
-    pending_frame: Option<ReassembledFrame>,
+    pending_frames: VecDeque<ReassembledFrame>,
     received: u64,
     sent: u64,
     receive_base: u64,
@@ -155,7 +157,7 @@ impl RtcLink {
             control: None,
             motion: None,
             queue: VecDeque::new(),
-            pending_frame: None,
+            pending_frames: VecDeque::new(),
             received: 0,
             sent: 0,
             receive_base: 0,
@@ -366,10 +368,8 @@ impl RtcLink {
             },
             Event::ChannelOpen(id, label) if label == CONTROL => self.control = Some(id),
             Event::ChannelOpen(id, label) if label == MOTION => self.motion = Some(id),
+            // SCTP's receive window bounds one drain; reliable input must not be dropped.
             Event::ChannelData(data) if data.binary && data.data.len() <= 8192 => {
-                if self.queue.len() >= 64 {
-                    bail!("WebRTC input queue exceeded");
-                }
                 self.queue
                     .push_back(Incoming::Packet(Bytes::from(data.data)));
             }
@@ -456,11 +456,13 @@ impl RtcLink {
                         if frame.is_keyframe {
                             self.queue
                                 .retain(|message| !matches!(message, Incoming::Keyframe));
-                            self.pending_frame = Some(frame);
-                        } else if self.pending_frame.is_some() {
+                            self.pending_frames.clear();
+                            self.pending_frames.push_back(frame);
+                        } else if self.pending_frames.len() >= PENDING_FRAMES {
+                            self.pending_frames.clear();
                             self.queue.push_back(Incoming::Keyframe);
                         } else {
-                            self.pending_frame = Some(frame);
+                            self.pending_frames.push_back(frame);
                         }
                     }
                     RtpMeta::Audio(header) => {
@@ -630,7 +632,7 @@ impl StreamTransport for RtcLink {
 
     async fn next(&mut self) -> Result<Incoming> {
         loop {
-            if let Some(frame) = self.pending_frame.take() {
+            if let Some(frame) = self.pending_frames.pop_front() {
                 return Ok(Incoming::Video(Box::new(frame)));
             }
             if let Some(message) = self.queue.pop_front() {

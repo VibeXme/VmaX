@@ -397,6 +397,8 @@ fn play(hwnd: HWND, input: &(Mutex<Pending>, Condvar)) -> Result<(), String> {
     let mut output = Renderer::new(hwnd).map_err(|e| e.to_string())?;
     let mut decoder: Option<(Format, Decoder)> = None;
     let mut previous = None;
+    let mut awaiting_key = false;
+    let mut key_requested = false;
     let mut decode_stalled = None;
     let mut presentation_stalled = None;
     let mut playout = Playout::new();
@@ -447,30 +449,40 @@ fn play(hwnd: HWND, input: &(Mutex<Pending>, Condvar)) -> Result<(), String> {
         }
         let gap = previous.is_some_and(|id: u32| id.wrapping_add(1) != frame.frame_id);
         previous = Some(frame.frame_id);
-        if gap
-            || decoder
-                .as_ref()
-                .is_some_and(|(active, _)| *active != format)
+        if decoder
+            .as_ref()
+            .is_some_and(|(active, _)| *active != format)
         {
             decoder = None;
         }
-        if decoder.is_none() {
+        // After a gap the references are gone: skip to the next keyframe, then reuse the decoder.
+        awaiting_key |= gap || decoder.is_none();
+        if awaiting_key {
             if !frame.is_keyframe {
-                input.0.lock().unwrap().playback.needs_keyframe = true;
-                if stalled_since.elapsed() >= Duration::from_secs(2) {
-                    restarts += 1;
-                    if restarts > MAX_RESTARTS {
-                        return Err("Decoder timed out waiting for a keyframe".into());
-                    }
-                    // Keep waiting; the request above is sent again.
+                // One request per gap (an IDR can take longer than the PLI throttle to arrive);
+                // re-ask every 2 s in case it was lost. Keyframe loss is the network, not the decoder.
+                if !key_requested || stalled_since.elapsed() >= Duration::from_secs(2) {
+                    input.0.lock().unwrap().playback.needs_keyframe = true;
+                    key_requested = true;
                     decode_stalled = None;
                 }
                 continue;
             }
-            decoder = Some((
-                format,
-                Decoder::new(&output.device, format).map_err(|e| e.to_string())?,
-            ));
+            awaiting_key = false;
+            key_requested = false;
+            *stalled_since = Instant::now();
+            match &decoder {
+                Some((_, active)) => unsafe {
+                    active.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)
+                }
+                .map_err(|e| e.to_string())?,
+                None => {
+                    decoder = Some((
+                        format,
+                        Decoder::new(&output.device, format).map_err(|e| e.to_string())?,
+                    ))
+                }
+            }
         }
         let started = Instant::now();
         let Some(sample) = decoder
@@ -509,13 +521,13 @@ fn play(hwnd: HWND, input: &(Mutex<Pending>, Condvar)) -> Result<(), String> {
         state.playback.render_submit_us += render_submit_us;
         state.playback.render_attempts += 1;
         state.playback.size = Some((format.width, format.height));
-        if displayed {
+        if displayed == Some(true) {
             state.playback.presented += 1;
             presentation_stalled = None;
             restarts = 0;
         } else {
             state.playback.dropped += 1;
-            if !state.visible {
+            if !state.visible || displayed.is_none() {
                 presentation_stalled = None;
             } else if presentation_stalled
                 .get_or_insert_with(Instant::now)
@@ -796,10 +808,11 @@ impl Renderer {
         sample: &IMFSample,
         format: Format,
         sharpness: u8,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<bool>, String> {
         unsafe {
+            // None: the compositor is not taking frames (lock screen, display off), not a swap-chain fault.
             if WaitForSingleObject(self.ready, 4) != WAIT_OBJECT_0 {
-                return Ok(false);
+                return Ok(None);
             }
             let buffer = sample
                 .GetBufferByIndex(0)
@@ -884,11 +897,14 @@ impl Renderer {
                 crate::native_d3d11::PRESENT_SYNC_INTERVAL,
                 self.present_flags,
             );
-            if status == DXGI_ERROR_WAS_STILL_DRAWING || status == DXGI_STATUS_OCCLUDED {
-                return Ok(false);
+            if status == DXGI_STATUS_OCCLUDED {
+                return Ok(None);
+            }
+            if status == DXGI_ERROR_WAS_STILL_DRAWING {
+                return Ok(Some(false));
             }
             status.ok().map_err(|e| e.to_string())?;
-            Ok(true)
+            Ok(Some(true))
         }
     }
 }

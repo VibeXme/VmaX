@@ -281,7 +281,7 @@ pub mod win {
     };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
         D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
         D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
         D3D11_VIDEO_PROCESSOR_FILTER, D3D11_VIDEO_PROCESSOR_FILTER_RANGE,
@@ -600,6 +600,8 @@ pub mod win {
         /// client draws its own pointer from local input, which is lower
         /// latency but cannot follow host-side state.
         pointer_overlay: bool,
+        /// CPU-readable copy of the pointer area, grown to the largest pointer seen.
+        pointer_staging: Option<(ID3D11Texture2D, u32, u32)>,
     }
 
     unsafe impl Send for DxgiCapturer {}
@@ -941,6 +943,7 @@ pub mod win {
                 pointer_position: (0, 0),
                 pointer_visible: false,
                 pointer_overlay: true,
+                pointer_staging: None,
             })
         }
 
@@ -1208,6 +1211,96 @@ pub mod win {
             }
         }
 
+        /// Draw the pointer into the encode texture, so every encoder streams it.
+        ///
+        /// Desktop Duplication leaves the pointer out of the desktop image. The
+        /// caller must have put a pointer-free frame into the texture first.
+        /// Returns whether anything was drawn.
+        pub fn draw_pointer(&mut self) -> Result<bool, String> {
+            // A rotated display requires transformed pointer coordinates.
+            if !self.pointer_overlay
+                || !self.pointer_visible
+                || self.rotation != DXGI_MODE_ROTATION_IDENTITY
+            {
+                return Ok(false);
+            }
+            let Some(shape) = self.pointer_shape.clone() else {
+                return Ok(false);
+            };
+            let (x, y) = self.pointer_position;
+            let (frame_w, frame_h) = (self.encode_width, self.encode_height);
+            let (native_w, native_h) = (self.native_width, self.native_height);
+            let Some(rect) =
+                crate::cursor::pointer_rect(frame_w, frame_h, x, y, native_w, native_h, &shape)
+            else {
+                return Ok(false);
+            };
+            let (w, h) = (rect.2 - rect.0, rect.3 - rect.1);
+            let grow = match &self.pointer_staging {
+                Some((_, sw, sh)) => (*sw < w || *sh < h).then(|| ((*sw).max(w), (*sh).max(h))),
+                None => Some((w, h)),
+            };
+            if let Some((sw, sh)) = grow {
+                let staging = create_bgra_texture(&self.device, sw, sh, true)?;
+                self.pointer_staging = Some((staging, sw, sh));
+            }
+            let Some((staging, _, _)) = self.pointer_staging.as_ref() else {
+                return Ok(false);
+            };
+            let area = D3D11_BOX {
+                left: rect.0,
+                top: rect.1,
+                front: 0,
+                right: rect.2,
+                bottom: rect.3,
+                back: 1,
+            };
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                self.context
+                    .CopySubresourceRegion(staging, 0, 0, 0, 0, &self.work_tex, 0, Some(&area));
+                self.context
+                    .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .map_err(|e| format!("Map pointer staging failed: {e}"))?;
+            }
+            let row_bytes = w as usize * 4;
+            let mut pixels = vec![0u8; row_bytes * h as usize];
+            for row in 0..h as usize {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        (mapped.pData as *const u8).add(row * mapped.RowPitch as usize),
+                        pixels.as_mut_ptr().add(row * row_bytes),
+                        row_bytes,
+                    );
+                }
+            }
+            unsafe { self.context.Unmap(staging, 0) };
+            crate::cursor::composite_region(
+                &mut pixels,
+                row_bytes,
+                (rect.0, rect.1),
+                rect,
+                frame_w,
+                frame_h,
+                x,
+                y,
+                native_w,
+                native_h,
+                &shape,
+            );
+            unsafe {
+                self.context.UpdateSubresource(
+                    &self.work_tex,
+                    0,
+                    Some(&area),
+                    pixels.as_ptr().cast(),
+                    row_bytes as u32,
+                    0,
+                );
+            }
+            Ok(true)
+        }
+
         pub fn read_bgra_into(&mut self, dst: &mut Vec<u8>) -> Result<(), String> {
             if self.staging_tex.is_none() {
                 self.staging_tex = Some(create_bgra_texture(
@@ -1250,28 +1343,6 @@ pub mod win {
                 self.context.Unmap(staging, 0);
             }
 
-            // Desktop Duplication leaves the pointer out of the desktop image,
-            // so it is composited here — after the frame was scaled to stream
-            // size, and with the pointer position scaled by the same factor so
-            // it lands where the user's cursor actually is.
-            //
-            // A rotated display requires transformed pointer coordinates.
-            if self.pointer_overlay
-                && self.pointer_visible
-                && self.rotation == DXGI_MODE_ROTATION_IDENTITY
-                && let Some(shape) = self.pointer_shape.as_ref()
-            {
-                crate::cursor::composite(
-                    dst,
-                    self.encode_width,
-                    self.encode_height,
-                    self.pointer_position.0,
-                    self.pointer_position.1,
-                    self.native_width,
-                    self.native_height,
-                    shape,
-                );
-            }
             Ok(())
         }
     }

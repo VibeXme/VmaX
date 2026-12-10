@@ -117,21 +117,21 @@ export function builtinPresets(baseConfig: VmaXConfig): SettingsPreset[] {
       "1080p 60 · Internet gaming",
       "The safe floor for play over the internet: 1080p at a constant 60 FPS with a 25 Mbps adaptive ceiling, light parity and a 30 ms repair window for internet jitter. Bad links cost detail, not frames.",
       { ...gaming, resolution: "1080p", framerate: 60, bitrateMbps: 25, sharpness: 30, viewerSharpness: 55 },
-      { protocol: "quic", fecRedundancyPct: 5, hardwareCursor: true, packetWindowMs: 30, congestionSensitivity: "low_latency" },
+      { protocol: "auto", fecRedundancyPct: 5, hardwareCursor: true, packetWindowMs: 30, congestionSensitivity: "low_latency" },
     ),
     make(
       "competitive_1080p120",
       "1080p 120 · Competitive",
       "For a high-refresh panel on a good internet link: 1080p at a constant 120 FPS with a 40 Mbps adaptive ceiling. Needs a steady 40 Mbps uplink on the host.",
       { ...gaming, resolution: "1080p", framerate: 120, bitrateMbps: 40, sharpness: 20, viewerSharpness: 40 },
-      { protocol: "quic", fecRedundancyPct: 5, hardwareCursor: true, packetWindowMs: 24, congestionSensitivity: "low_latency" },
+      { protocol: "auto", fecRedundancyPct: 5, hardwareCursor: true, packetWindowMs: 24, congestionSensitivity: "low_latency" },
     ),
     make(
       "lan_1440p120",
       "1440p 120 · LAN",
       "Same network or a private overlay only: 1440p at a constant 120 FPS with a 70 Mbps budget, no parity overhead and the shortest repair window.",
       { ...gaming, resolution: "1440p", framerate: 120, bitrateMbps: 70, sharpness: 30, viewerSharpness: 55 },
-      { protocol: "quic", fecRedundancyPct: 0, hardwareCursor: true, packetWindowMs: 16, congestionSensitivity: "low_latency" },
+      { protocol: "auto", fecRedundancyPct: 0, hardwareCursor: true, packetWindowMs: 16, congestionSensitivity: "low_latency" },
     ),
   ];
 }

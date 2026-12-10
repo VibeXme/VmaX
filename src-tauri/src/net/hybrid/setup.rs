@@ -180,7 +180,10 @@ pub(super) async fn negotiate(
         let peer = if host { direct.client } else { direct.host };
         let local_addr = if host { direct.host } else { direct.client };
         // Both participants validate the addresses from the encrypted exchange.
-        let valid = valid_candidate(peer) && current.direct.contains(&local_addr);
+        // The client's own address may be peer-reflexive (symmetric/carrier NAT), learned by the host
+        // from HMAC-authenticated probes, so the client checks the host address the host advertised instead.
+        let own = if host { current.direct.contains(&local_addr) } else { remote.direct.contains(&peer) };
+        let valid = valid_candidate(peer) && own;
         signaling.send(&valid).await?;
         let remote_valid: bool = signaling.recv().await?;
         if !valid || !remote_valid {
@@ -237,13 +240,22 @@ async fn probe(
     let mut selected = None;
     let mut nonce = [0; 8];
     getrandom::getrandom(&mut nonce).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    // Host only: client addresses seen on authenticated probes but not advertised (peer-reflexive),
+    // as behind a symmetric 5G carrier NAT the STUN-reported port is not the one the host sees.
+    let mut learned: Vec<SocketAddr> = Vec::new();
     loop {
         tokio::select! {
             _ = &mut deadline => return Ok(selected),
-            _ = ticks.tick() => for (index, &target) in remote.direct.iter().enumerate() {
-                if !valid_candidate(target) { continue; }
-                let msg = probe_packet(&outgoing, 1, index as u8, nonce, None);
-                let _ = socket.send_to(&msg, socket_target(target, ipv6)).await;
+            _ = ticks.tick() => {
+                for (index, &target) in remote.direct.iter().enumerate() {
+                    if !valid_candidate(target) { continue; }
+                    let msg = probe_packet(&outgoing, 1, index as u8, nonce, None);
+                    let _ = socket.send_to(&msg, socket_target(target, ipv6)).await;
+                }
+                for &target in &learned {
+                    let msg = probe_packet(&outgoing, 1, LEARNED, nonce, None);
+                    let _ = socket.send_to(&msg, socket_target(target, ipv6)).await;
+                }
             },
             received = socket.recv_from(&mut buf) => {
                 let Ok((size, from)) = received else { continue };
@@ -252,8 +264,11 @@ async fn probe(
                 if buf[0] == 1 {
                     let msg = probe_packet(&outgoing, 2, buf[1], buf[2..10].try_into()?, Some(from));
                     let _ = socket.send_to(&msg, socket_target(from, ipv6)).await;
+                    if host && learned.len() < 4 && valid_candidate(from) && !remote.direct.contains(&from) && !learned.contains(&from) {
+                        learned.push(from);
+                    }
                 } else if host && selected.is_none() && buf[0] == 2 && buf[2..10] == nonce {
-                    if remote.direct.get(usize::from(buf[1])).is_none() { continue; }
+                    if buf[1] != LEARNED && remote.direct.get(usize::from(buf[1])).is_none() { continue; }
                     let ip = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&buf[10..26])?);
                     let host_addr = canonical_addr(SocketAddr::new(ip.into(), u16::from_be_bytes(buf[26..28].try_into()?)));
                     if local.direct.contains(&host_addr) {
@@ -264,6 +279,9 @@ async fn probe(
         }
     }
 }
+
+/// Probe index for a peer-reflexive target the host learned; candidate lists hold at most 16.
+const LEARNED: u8 = 0xFF;
 
 fn probe_packet(
     key: &hmac::Key,
@@ -286,4 +304,23 @@ fn probe_packet(
     let tag = hmac::sign(key, &bytes[..30]);
     bytes[30..].copy_from_slice(tag.as_ref());
     bytes
+}
+
+#[cfg(test)]
+mod peer_reflexive_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn host_selects_a_client_address_it_only_saw_on_probes() {
+        let host = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let host_c = Candidates { direct: vec![host.local_addr().unwrap()], key: [1; 32], relay_only: false };
+        // The client advertised a wrong port, as a symmetric NAT's STUN answer would give.
+        let client_c = Candidates { direct: vec!["127.0.0.1:9".parse().unwrap()], key: [2; 32], relay_only: false };
+        let (h, c) = tokio::join!(probe(&host, &host_c, &client_c, true), probe(&client, &client_c, &host_c, false));
+        c.unwrap();
+        let selected = h.unwrap().expect("host should pick the learned client address");
+        assert_eq!(selected.host, host.local_addr().unwrap());
+        assert_eq!(selected.client, client.local_addr().unwrap());
+    }
 }

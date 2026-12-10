@@ -1163,6 +1163,9 @@ pub struct VideoReassembler {
     missing_whole: BTreeMap<u64, (Instant, u8)>,
     /// Frames already reported as dropped by `evict_expired`.
     evicted: std::collections::BTreeSet<u64>,
+    /// Dropped frames by cause: a newer frame completed first, or the frame timed out.
+    pub(crate) superseded: u64,
+    pub(crate) expired: u64,
 }
 
 /// NACK attempts per frame before it is left to expire.
@@ -1184,6 +1187,8 @@ impl VideoReassembler {
             newest_seen: None,
             missing_whole: BTreeMap::new(),
             evicted: std::collections::BTreeSet::new(),
+            superseded: 0,
+            expired: 0,
         }
     }
 
@@ -1274,7 +1279,15 @@ impl VideoReassembler {
                 .copied()
                 .filter(|id| *id < header.frame_id)
                 .collect();
-            let dropped_frames = dropped_from_sweep + stale_ids.len() as u32;
+            // A frame that lost every datagram never entered `in_flight`; count it
+            // unless an earlier sweep already reported it as expired.
+            let first = self.last_completed_frame.map_or(header.frame_id, |last| last + 1);
+            let unseen = ((header.frame_id - first) as usize)
+                .saturating_sub(stale_ids.len() + self.evicted.range(first..header.frame_id).count())
+                as u32;
+            self.evicted.retain(|&id| id > header.frame_id);
+            self.superseded += stale_ids.len() as u64 + u64::from(unseen);
+            let dropped_frames = dropped_from_sweep + stale_ids.len() as u32 + unseen;
             for id in stale_ids {
                 self.retire_frame(id);
             }
@@ -1325,10 +1338,9 @@ impl VideoReassembler {
                 continue;
             }
             self.retire_frame(id);
-            if self.retransmit {
-                self.evicted.insert(id);
-            }
+            self.evicted.insert(id);
         }
+        self.expired += u64::from(dropped);
         dropped
     }
 
@@ -1500,5 +1512,24 @@ mod retransmit_tests {
         let _ = r.push_datagram(&three[0]);
         assert_eq!(completed(Some(r.push_datagram(&three[1]).unwrap())), (3, 1));
         assert!(r.nack_requests(Instant::now(), Duration::ZERO).is_empty());
+    }
+
+    #[test]
+    fn without_retransmit_a_wholly_lost_frame_is_reported_once() {
+        let mut r = VideoReassembler::new(Duration::from_millis(5));
+        for packet in frame(1, true) {
+            let _ = r.push_datagram(&packet);
+        }
+        // Frame 2 never arrives at all.
+        let three = frame(3, false);
+        let _ = r.push_datagram(&three[0]);
+        assert_eq!(completed(Some(r.push_datagram(&three[1]).unwrap())), (3, 1));
+        // Frame 4 expires in a sweep; completing frame 5 must not count it again.
+        let _ = r.push_datagram(&frame(4, false)[0]);
+        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(r.evict_expired(), 1);
+        let five = frame(5, false);
+        let _ = r.push_datagram(&five[0]);
+        assert_eq!(completed(Some(r.push_datagram(&five[1]).unwrap())), (5, 0));
     }
 }

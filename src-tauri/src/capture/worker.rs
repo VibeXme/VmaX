@@ -2,7 +2,7 @@
 use super::*;
 use std::ops::{Deref, DerefMut};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering},
 };
 use std::thread::{self, JoinHandle};
@@ -26,7 +26,10 @@ pub struct CaptureWorker {
     view: DxgiCapturer,
     // GPU commands copying into and out of this surface are ordered by the mailbox mutex.
     snapshot: ID3D11Texture2D,
-    mailbox: Arc<Mutex<Mailbox>>,
+    // The condvar wakes `wait_frame` as soon as the capture thread publishes.
+    mailbox: Arc<(Mutex<Mailbox>, Condvar)>,
+    // The work texture holds a drawn pointer and must be restored before reuse.
+    pointer_drawn: bool,
     sharpness: Arc<AtomicU8>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -99,11 +102,13 @@ impl CaptureWorker {
             pointer_position: (0, 0),
             pointer_visible: false,
             pointer_overlay: true,
+            pointer_staging: None,
         };
         let mut worker = Self {
             view,
             snapshot,
             mailbox: Default::default(),
+            pointer_drawn: false,
             sharpness: Arc::new(AtomicU8::new(35)),
             stop: Default::default(),
             thread: None,
@@ -144,16 +149,18 @@ impl CaptureWorker {
                         let result = source.capture_frame(0, false);
                         let capture_time = started.elapsed();
                         if !matches!(result, Ok(true)) || source.static_screen {
-                            thread::sleep(Duration::from_millis(2));
+                            thread::sleep(Duration::from_millis(1));
                         }
                         let retry = matches!(&result, Ok(false)) && !source.has_valid_frame();
                         {
-                            let mut slot = mailbox.lock().unwrap_or_else(|e| e.into_inner());
+                            let (lock, signal) = &*mailbox;
+                            let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
                             if source.take_capture_discontinuity() {
                                 slot.discontinuity = true;
                                 slot.ready = false;
                                 slot.texture_changed = false;
                                 last_published = None;
+                                signal.notify_one();
                             }
                             match result {
                                 Ok(true) => {
@@ -180,10 +187,12 @@ impl CaptureWorker {
                                     slot.visible = source.pointer_visible;
                                     slot.capture_count += 1;
                                     slot.capture_time += capture_time;
+                                    signal.notify_one();
                                 }
                                 Ok(false) => {}
                                 Err(error) => {
                                     slot.error = Some(error);
+                                    signal.notify_one();
                                     break;
                                 }
                             }
@@ -203,15 +212,22 @@ impl CaptureWorker {
         self.sharpness.store(level, Ordering::Relaxed);
     }
     pub fn take_capture_sample(&self) -> (u32, Duration) {
-        let mut slot = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
         (
             std::mem::take(&mut slot.capture_count),
             std::mem::take(&mut slot.capture_time),
         )
     }
 
+    /// Block until the capture thread publishes a frame, a discontinuity or an
+    /// error, or until `deadline`. True when something arrived; then call
+    /// [`Self::latest_frame`] at once instead of waiting for the pacing grid.
+    pub fn wait_frame(&self, deadline: Instant) -> bool {
+        wait_published(&self.mailbox, deadline)
+    }
+
     pub fn latest_frame(&mut self, force: bool) -> Result<bool, String> {
-        let mut slot = self.mailbox.lock().map_err(|_| "Capture thread stopped")?;
+        let mut slot = self.mailbox.0.lock().map_err(|_| "Capture thread stopped")?;
         if let Some(error) = &slot.error {
             return Err(error.clone());
         }
@@ -222,7 +238,7 @@ impl CaptureWorker {
         if !std::mem::take(&mut slot.ready) {
             return Ok(self.view.has_valid_frame && (force || is_constant_fps()));
         }
-        if std::mem::take(&mut slot.texture_changed) {
+        if std::mem::take(&mut slot.texture_changed) || self.pointer_drawn {
             unsafe {
                 self.view
                     .context
@@ -234,8 +250,24 @@ impl CaptureWorker {
         self.view.pointer_shape = slot.pointer.clone();
         self.view.pointer_position = slot.position;
         self.view.pointer_visible = slot.visible;
+        drop(slot);
+        // The pointer is cosmetic: a failed draw must not cost the frame.
+        self.pointer_drawn = self.view.draw_pointer().unwrap_or(false);
         Ok(true)
     }
+}
+
+fn wait_published(mailbox: &(Mutex<Mailbox>, Condvar), deadline: Instant) -> bool {
+    let (lock, signal) = mailbox;
+    let Ok(slot) = lock.lock() else {
+        return true;
+    };
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    signal
+        .wait_timeout_while(slot, timeout, |s| {
+            !s.ready && !s.discontinuity && s.error.is_none()
+        })
+        .map_or(true, |(_, result)| !result.timed_out())
 }
 
 impl Drop for CaptureWorker {
@@ -245,5 +277,29 @@ impl Drop for CaptureWorker {
             thread.thread().unpark();
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_published_wakes_on_publish_and_times_out_without_one() {
+        let mailbox: Arc<(Mutex<Mailbox>, Condvar)> = Default::default();
+        let started = Instant::now();
+        assert!(!wait_published(&mailbox, started + Duration::from_millis(20)));
+        assert!(started.elapsed() >= Duration::from_millis(20));
+
+        let publisher = mailbox.clone();
+        let thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(10));
+            publisher.0.lock().unwrap().ready = true;
+            publisher.1.notify_one();
+        });
+        let started = Instant::now();
+        assert!(wait_published(&mailbox, started + Duration::from_secs(5)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        thread.join().unwrap();
     }
 }

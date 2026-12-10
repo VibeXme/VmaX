@@ -79,10 +79,15 @@ impl EncodeFpsLimit {
             self.fast_since = None;
             let since = *self.slow_since.get_or_insert(now);
             self.limited |= now.saturating_duration_since(since) >= Duration::from_secs(2);
-        } else if encode_ms < budget_ms * 0.8 {
+        } else {
+            // Only continuous slowness (or fastness) counts; an in-budget sample resets it.
             self.slow_since = None;
-            let since = *self.fast_since.get_or_insert(now);
-            self.limited &= now.saturating_duration_since(since) < Duration::from_secs(10);
+            if encode_ms < budget_ms * 0.8 {
+                let since = *self.fast_since.get_or_insert(now);
+                self.limited &= now.saturating_duration_since(since) < Duration::from_secs(10);
+            } else {
+                self.fast_since = None;
+            }
         }
         if self.limited { fps.min(30) } else { fps }
     }
@@ -98,6 +103,52 @@ fn slow_encoder_falls_back_to_thirty_fps_and_recovers() {
     assert_eq!(limit.fps(start + Duration::from_secs(4), 10.0, 60), 30);
     assert_eq!(limit.fps(start + Duration::from_secs(14), 10.0, 60), 60);
     assert_eq!(limit.fps(start + Duration::from_secs(20), 40.0, 30), 30);
+}
+
+#[test]
+fn brief_encode_spikes_do_not_latch_thirty_fps() {
+    let start = Instant::now();
+    let mut limit = EncodeFpsLimit::default();
+    assert_eq!(limit.fps(start, 18.0, 60), 60);
+    assert_eq!(limit.fps(start + Duration::from_secs(1), 15.0, 60), 60);
+    assert_eq!(limit.fps(start + Duration::from_millis(2100), 18.0, 60), 60);
+}
+
+#[test]
+fn video_delivery_keeps_deltas_until_a_keyframe_or_the_cap() {
+    let mut delivery = VideoDelivery {
+        channel: Channel::new(|_| Ok(())),
+        in_flight: false,
+        pending: std::collections::VecDeque::new(),
+        superseded: 0,
+    };
+    let frame = |key| build_video_ipc_frame(0, 0, 0, key, &[], 0);
+    delivery.offer(frame(true));
+    delivery.offer(frame(false));
+    delivery.offer(frame(false));
+    assert_eq!((delivery.pending.len(), delivery.superseded), (2, 0));
+    delivery.offer(frame(true));
+    assert_eq!((delivery.pending.len(), delivery.superseded), (1, 2));
+    for _ in 0..VideoDelivery::MAX_PENDING {
+        delivery.offer(frame(false));
+    }
+    assert_eq!((delivery.pending.len(), delivery.superseded), (1, 10));
+}
+
+/// How long an IDR occupies the path: one RTT, its serialization at the target
+/// rate and some jitter. A full-IDR request inside this window predates its
+/// arrival. Capped so a really lost IDR is re-sent on the client's next retry.
+fn idr_arrival_window(rtt_ms: f32, idr_bytes: usize, bitrate_bps: u32) -> Duration {
+    let send_ms = idr_bytes as f32 * 8000.0 / bitrate_bps.max(1) as f32;
+    Duration::from_secs_f32(((rtt_ms + send_ms + 50.0) / 1000.0).clamp(0.0, 0.5))
+}
+
+#[test]
+fn idr_arrival_window_covers_rtt_and_send_time() {
+    // 5G: 70 ms RTT, 200 KB IDR at 12 Mbps -> ~253 ms, so the 200 ms retry is absorbed.
+    let window = idr_arrival_window(70.0, 200_000, 12_000_000);
+    assert!(window > Duration::from_millis(250) && window < Duration::from_millis(260));
+    assert_eq!(idr_arrival_window(400.0, 1_000_000, 0), Duration::from_millis(500));
 }
 
 fn default_upload_mbps() -> u32 { 30 }
@@ -493,20 +544,27 @@ struct LastHostConfig {
 struct VideoDelivery {
     channel: Channel<InvokeResponseBody>,
     in_flight: bool,
-    pending: Option<Vec<u8>>,
+    pending: std::collections::VecDeque<Vec<u8>>,
     superseded: u64,
 }
 
 impl VideoDelivery {
+    /// Frames queued behind an unacknowledged one (about 130 ms at 60 fps).
+    const MAX_PENDING: usize = 8;
+
     fn offer(&mut self, frame: Vec<u8>) {
-        if self.pending.replace(frame).is_some() {
-            self.superseded = self.superseded.saturating_add(1);
+        // Deltas are inter-coded, so only a keyframe (byte 13) may drop older frames;
+        // the cap bounds memory while the WebView stalls, and JS turns that gap into one IDR.
+        if frame.get(13) == Some(&1) || self.pending.len() >= Self::MAX_PENDING {
+            self.superseded = self.superseded.saturating_add(self.pending.len() as u64);
+            self.pending.clear();
         }
+        self.pending.push_back(frame);
         self.flush();
     }
 
     fn flush(&mut self) {
-        if !self.in_flight && let Some(frame) = self.pending.take() {
+        if !self.in_flight && let Some(frame) = self.pending.pop_front() {
             self.in_flight = self.channel.send(InvokeResponseBody::Raw(frame)).is_ok();
         }
     }
@@ -822,6 +880,8 @@ async fn spawn_host_capture_thread(
             prioritize_codec(&mut preferred_codecs);
             let mut current_bitrate = max_bps;
             let mut next_bitrate_retry = Instant::now();
+            // Frame rate the encoder's rate control was last configured for.
+            let mut applied_fps: u16 = target_fps;
             let mut forced_refresh_frames = 0;
             let mut recent_encoded: std::collections::VecDeque<(u32, u64)> =
                 std::collections::VecDeque::with_capacity(16);
@@ -902,11 +962,13 @@ async fn spawn_host_capture_thread(
             // Smoothness guard state: encode-throughput scaling with hysteresis.
             let mut encode_fps_scale: f32 = 1.0;
             let mut encode_fps_limit = EncodeFpsLimit::default();
+            let mut last_idr: Option<(Instant, Duration)> = None;
             let mut last_scale_change = Instant::now();
             let mut over_budget_since: Option<Instant> = None;
             let mut under_budget_since: Option<Instant> = None;
 
             let mut backlog_skips = 0u32;
+            let mut slot_started = Instant::now();
             let mut capture_errors = 0;
             let mut capture_waiting_since: Option<Instant> = None;
             let mut encode_errors = 0;
@@ -1180,6 +1242,7 @@ async fn spawn_host_capture_thread(
                                     encode_errors = 0;
                                     encoder_waiting_since = None;
                                     retry_delay = Duration::from_millis(15);
+                                    applied_fps = target_fps;
                                     pacing.resync(Instant::now());
                                     emit_packet_log(
                                         &app_thread,
@@ -1239,6 +1302,7 @@ async fn spawn_host_capture_thread(
                         ) {
                             Ok(mut new_enc) => {
                                 new_enc.force_keyframe();
+                                applied_fps = target_fps;
                                 emit_packet_log(
                                     &app_thread,
                                     "VIDEO",
@@ -1260,12 +1324,14 @@ async fn spawn_host_capture_thread(
                     }
                 }
 
-                if desired_bps != current_bitrate
+                // NVENC sizes frames and VBV from its frame rate, so a lower pace_fps must reach it too.
+                if (desired_bps != current_bitrate || pace_fps != applied_fps)
                     && now >= next_bitrate_retry
                 {
-                    match enc.set_bitrate_bps(desired_bps) {
+                    match enc.reconfigure_bitrate(desired_bps, u32::from(pace_fps)) {
                         Ok(()) => {
                             current_bitrate = desired_bps;
+                            applied_fps = pace_fps;
                         }
                         Err(error) => {
                             next_bitrate_retry = now + Duration::from_secs(1);
@@ -1275,6 +1341,8 @@ async fn spawn_host_capture_thread(
                 }
 
                 if !controls.connected.load(Ordering::Relaxed) {
+                    // A new viewer never saw the last IDR, so its request must not coalesce.
+                    last_idr = None;
                     capture_waiting_since = None;
                     encoder_waiting_since = None;
                     std::thread::sleep(Duration::from_millis(50));
@@ -1359,9 +1427,14 @@ async fn spawn_host_capture_thread(
                 let discontinuity = cap.take_capture_discontinuity();
                 if discontinuity && !valid_frame {
                     controls.force_idr.store(true, Ordering::Release);
+                    last_idr = None;
                 }
                 if valid_frame {
-                    if controls.force_idr.swap(false, Ordering::AcqRel) || discontinuity {
+                    // An IDR still on its way answers repeat requests; another one only adds a burst.
+                    // A request inside the window is kept pending, not dropped, so it is served when the window ends.
+                    let idr_requested = !last_idr.is_some_and(|(at, window)| at.elapsed() < window)
+                        && controls.force_idr.swap(false, Ordering::AcqRel);
+                    if idr_requested || discontinuity {
                         controls.force_intra_refresh.store(0, Ordering::Release);
                         controls
                             .invalidate_after_frame_id
@@ -1445,6 +1518,11 @@ async fn spawn_host_capture_thread(
                             telemetry.bitrate.add(au.payload.len(), Instant::now());
                             if au.is_keyframe {
                                 recent_encoded.clear();
+                                last_idr = Some((Instant::now(), idr_arrival_window(
+                                    crate::capture::latest_network_latency_ms() * 2.0,
+                                    au.payload.len(),
+                                    controls.target_bitrate_bps.load(Ordering::Relaxed),
+                                )));
                             }
                             if recent_encoded.len() >= 16 {
                                 recent_encoded.pop_front();
@@ -1550,7 +1628,17 @@ async fn spawn_host_capture_thread(
                 }
 
                 pacing.set_fps(pace_fps);
-                pacing.wait_next_frame();
+                // Encode when the desktop presents instead of on a grid that beats against it.
+                // 7/8 of a slot as minimum spacing keeps a faster desktop from raising the fps.
+                crate::transport::spin_sleep_until(slot_started + pacing.interval() * 7 / 8);
+                let grid = pacing.next_deadline().min(Instant::now() + Duration::from_millis(32));
+                if cap.wait_frame(grid.checked_sub(Duration::from_millis(1)).unwrap_or(grid)) {
+                    pacing.resync(Instant::now());
+                } else {
+                    // Static desktop: repeat or skip on the grid as before.
+                    pacing.wait_next_frame();
+                }
+                slot_started = Instant::now();
             }
             drop(encoder.take());
             drop(capturer.take());
@@ -1948,7 +2036,9 @@ fn register_session<'a>(
                                     );
                                     // Only blame MediaCodec when whole frames reached it and none decoded;
                                     // the frame-rendered callback alone is unreliable on vendor decoders.
-                                    let stalled = packets > 0 && received > 0 && fps == 0 && decoded == 0;
+                                    // Before a keyframe reaches it no decoder can output; that wait must not burn the restart budget.
+                                    let stalled = crate::android_jni::keyframe_fed()
+                                        && packets > 0 && received > 0 && fps == 0 && decoded == 0;
                                     native_stalled_seconds = if stalled { native_stalled_seconds.saturating_add(1) } else { 0 };
                                     if native_stalled_seconds >= 3 {
                                         native_stalled_seconds = 0;
@@ -2529,9 +2619,23 @@ fn register_session<'a>(
                     );
                 }
                 let app_rehost = ctx.app.clone();
+                let ended_control_tx = session_tx.control_tx.clone();
                 tauri::async_runtime::spawn(async move {
                     let state = app_rehost.state::<AppState>();
-                    if state.host_auto_rehost.load(Ordering::Acquire) {
+                    if !state.host_auto_rehost.load(Ordering::Acquire) {
+                        // One-shot host: release capture, NVENC, audio and HIGH priority now
+                        // (here, not in the forwarder, which stop_active_internal aborts).
+                        let _lifecycle = state.session_lifecycle.lock().await;
+                        let still_ours = state.active_tx.lock().await.as_ref()
+                            .is_some_and(|tx| tx.control_tx.same_channel(&ended_control_tx));
+                        if still_ours && !state.host_auto_rehost.load(Ordering::Acquire) {
+                            stop_active_internal(&state).await;
+                            let _ = app_rehost.emit(
+                                "vmax://hardware-telemetry",
+                                HardwareTelemetryPayload::default(),
+                            );
+                        }
+                    } else {
                         let saved_cfg = state.last_host_config.lock().ok().and_then(|g| g.clone());
                         if let Some(cfg) = saved_cfg {
                             emit_packet_log(
@@ -3679,7 +3783,7 @@ pub async fn subscribe_stream_frames(
         *guard = Some(VideoDelivery {
             channel: on_frame,
             in_flight: false,
-            pending: None,
+            pending: std::collections::VecDeque::new(),
             superseded: 0,
         });
     }

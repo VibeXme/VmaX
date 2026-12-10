@@ -192,7 +192,15 @@ async fn serve(listener: TcpListener, config: Arc<Config>) -> io::Result<()> {
     let rooms = Rooms::default();
     let budget = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
-        let (conn, _) = listener.accept().await?;
+        let (conn, _) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                // Transient (RST before accept, EMFILE): keep serving; the pause avoids a busy loop.
+                tracing::warn!(%error, "regional accept failed");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
         let Ok(permit) = budget.clone().try_acquire_owned() else {
             continue;
         };

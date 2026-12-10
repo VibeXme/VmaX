@@ -45,6 +45,8 @@ const LAN_DELTA_WIRE_RATE: u32 = 160_000_000;
 const VIDEO_RECEIVE_BUFFER: usize = 8 * 1024 * 1024;
 const RECEIVE_DRAIN_LIMIT: usize = 32;
 const RECEIVE_RING_CAPACITY: usize = 2048;
+// Frames encoded while a large one paces wait here; the room's watch keeps only the newest.
+const VIDEO_QUEUE: usize = 4;
 
 struct Datagram {
     bytes: [u8; 1500],
@@ -131,7 +133,7 @@ pub(super) struct RawLink {
     peer: Option<PeerID>,
     cipher: Cipher,
     input: VecDeque<Incoming>,
-    video: Option<Pending>,
+    video: VecDeque<Pending>,
     next_video_slot: Instant,
     assembly: BTreeMap<u32, Assembly>,
     packets: u64,
@@ -148,6 +150,7 @@ struct Pending {
     shards: std::vec::IntoIter<Bytes>,
     next: Instant,
     deadline: Instant,
+    age: Duration,
     spacing: Duration,
     keyframe: bool,
     blocked_until: Instant,
@@ -194,7 +197,7 @@ impl RawLink {
             peer: None,
             cipher: Cipher::new(send_key, recv_key)?,
             input: VecDeque::new(),
-            video: None,
+            video: VecDeque::new(),
             next_video_slot: Instant::now(),
             assembly: BTreeMap::new(),
             packets: 0,
@@ -253,19 +256,27 @@ impl RawLink {
             let now = Instant::now();
             let Some(video) = self
                 .video
-                .as_ref()
+                .front()
                 .filter(|video| video.next <= horizon && video.blocked_until <= now)
             else {
                 break;
             };
             if now >= video.deadline {
-                self.video = None;
-                self.input.push_back(Incoming::Keyframe);
+                // Deltas queued behind the expired frame reference it; a queued keyframe does not.
+                self.video.pop_front();
+                while self.video.front().is_some_and(|next| !next.keyframe) {
+                    self.video.pop_front();
+                }
+                if self.video.is_empty() {
+                    self.input.push_back(Incoming::Keyframe);
+                } else {
+                    self.start_video();
+                }
                 break;
             }
             let shard = video.shards.as_slice()[0].clone();
             let sealed = self.seal_packet(&shard)?;
-            let video = self.video.as_mut().unwrap();
+            let video = self.video.front_mut().unwrap();
             match self.socket.try_send(&sealed) {
                 Ok(_) => self.sent_packets += 1,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -285,12 +296,26 @@ impl RawLink {
             video.next += video.spacing;
             self.next_video_slot = video.next;
             if video.shards.len() == 0 {
-                self.video = None;
+                self.video.pop_front();
+                self.start_video();
                 self.input.push_back(Incoming::VideoReady);
                 break;
             }
         }
         Ok(())
+    }
+
+    /// Starts the time budget and pacing schedule of the frame at the queue front.
+    fn start_video(&mut self) {
+        let now = Instant::now();
+        let slot = self.next_video_slot;
+        if let Some(video) = self.video.front_mut() {
+            // Carry the pacing schedule across frames, including slots sent early.
+            video.next = slot.max(now);
+            // Charge only time in this frame's send slot to the network budget.
+            video.deadline = now + video.age;
+            video.blocked_until = now;
+        }
     }
 
     async fn flush_enet(&mut self) -> Result<()> {
@@ -310,11 +335,11 @@ impl RawLink {
             match self.enet.service()?.map(|event| event.no_ref()) {
                 Some(EventNoRef::Connect { peer, .. }) => self.peer = Some(peer),
                 Some(EventNoRef::Disconnect { .. }) => bail!("ENet peer disconnected"),
-                Some(EventNoRef::Receive { packet, .. }) if self.input.len() < 32 => {
+                // pump() only runs on an empty queue and this loop is capped, so it stays bounded.
+                Some(EventNoRef::Receive { packet, .. }) => {
                     self.input
                         .push_back(Incoming::Packet(Bytes::copy_from_slice(packet.data())));
                 }
-                Some(_) => bail!("ENet input queue exceeded"),
                 None => break,
             }
         }
@@ -323,7 +348,7 @@ impl RawLink {
             return Ok(());
         }
 
-        let next = self.video.as_ref().map_or(Instant::now() + TICK, |video| {
+        let next = self.video.front().map_or(Instant::now() + TICK, |video| {
             video.next.max(video.blocked_until).min(Instant::now() + TICK)
         });
         tokio::select! {
@@ -433,7 +458,7 @@ impl StreamTransport for RawLink {
     }
 
     fn keyframe_in_flight(&self) -> bool {
-        self.video.as_ref().is_some_and(|frame| frame.keyframe)
+        self.video.iter().any(|frame| frame.keyframe)
     }
 
     fn path(&self) -> Path {
@@ -465,18 +490,16 @@ impl StreamTransport for RawLink {
     }
 
     fn can_accept_video(&self) -> bool {
-        self.video.is_none()
+        self.video.len() < VIDEO_QUEUE
     }
 
     async fn video(&mut self, frame: OutboundVideoFrame, rate: u32) -> Result<bool> {
         self.send_due_video()?;
-        // The room's watch channel retains the newest waiting access unit
-        // while this slot drains. Replacing partially sent references is unsafe.
-        if self.video.is_some() || frame.payload.len() + FRAME_INFO > BODY * MAX_SHARDS {
+        // Replacing partially sent references is unsafe, so full queues refuse new frames.
+        if self.video.len() >= VIDEO_QUEUE || frame.payload.len() + FRAME_INFO > BODY * MAX_SHARDS {
             return Ok(false);
         }
-        let overhead = if frame.is_keyframe { 125 } else { 63 };
-        let mut wire_rate = crate::transport::paced_wire_rate(rate, overhead).max(1);
+        let mut wire_rate = crate::transport::paced_wire_rate(rate, 125).max(1);
         let path = self.path();
         if !frame.is_keyframe
             && matches!(path.kind, ConnectionPath::LanRawUdp)
@@ -504,23 +527,24 @@ impl StreamTransport for RawLink {
             DELTA_AGE
         };
         let now = Instant::now();
-        // Charge only time in this one-frame send slot to the network budget.
-        // Slow encode has already happened when the latest access unit arrives.
-        let deadline = now + age;
-        // Carry the pacing schedule across frames, including slots sent early.
-        let next = self.next_video_slot.max(now);
         if keyframe {
             self.input
                 .retain(|message| !matches!(message, Incoming::Keyframe));
+            // Queued deltas that have not started are superseded by this keyframe.
+            self.video.truncate(1);
         }
-        self.video = Some(Pending {
+        self.video.push_back(Pending {
             shards: shards.into_iter(),
-            next,
-            deadline,
+            next: now,
+            deadline: now,
+            age,
             spacing,
             keyframe,
             blocked_until: now,
         });
+        if self.video.len() == 1 {
+            self.start_video();
+        }
         self.send_due_video()?;
         Ok(true)
     }
@@ -695,13 +719,12 @@ fn shards(frame: OutboundVideoFrame) -> Result<Vec<Bytes>> {
     padded.extend_from_slice(&frame.payload);
     padded.resize(data * BODY, 0);
     let groups = data.div_ceil(GROUP);
-    let mut output = Vec::with_capacity(data + groups * if frame.is_keyframe { 2 } else { 1 });
+    let mut output = Vec::with_capacity(data + groups * 2);
     for (group, chunk) in padded.chunks(GROUP * BODY).enumerate() {
         let count = chunk.len() / BODY;
         let mut pieces: Vec<_> = chunk.chunks(BODY).map(<[u8]>::to_vec).collect();
-        // Reed-Solomon's first parity row is the same with one or two
-        // parity shards, so existing receivers can repair these deltas.
-        let parity_shards = if frame.is_keyframe { parity(count) } else { 1 };
+        // Deltas need two parity shards too: one loss repair per group failed ~6% of 5G frames.
+        let parity_shards = parity(count);
         pieces.resize_with(count + parity_shards, || vec![0; BODY]);
         coder(count, parity_shards).encode(&mut pieces)?;
         for (index, piece) in pieces.iter().enumerate() {
@@ -757,7 +780,7 @@ mod tests {
             let mut frames = tokio::time::interval(Duration::from_micros(16_667));
             frames.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut next = 1;
-            while next <= total || !host.can_accept_video() {
+            while next <= total || !host.video.is_empty() {
                 tokio::select! {
                     _ = frames.tick(), if next <= total && host.can_accept_video() => {
                         ensure!(host.video(OutboundVideoFrame {
@@ -802,7 +825,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn single_parity_delta_recovers_one_missing_packet_per_group() -> Result<()> {
+    async fn delta_recovers_one_missing_packet_per_group() -> Result<()> {
         let payload = Bytes::from(vec![0x55; BODY * 32 - FRAME_INFO]);
         let frame = OutboundVideoFrame {
             meta: FrameTelemetry::full_range_hardware(1, 2560, 1440),
@@ -815,7 +838,7 @@ mod tests {
             payload: payload.clone(),
         };
         let packets = shards(frame)?;
-        assert_eq!(packets.len(), 34);
+        assert_eq!(packets.len(), 36);
         let (mut host, mut viewer) = loopback_pair().await?;
         let send = async {
             for packet in packets {
@@ -891,7 +914,7 @@ mod tests {
             payload: payload.clone(),
         };
         assert!(host.video(frame, 200_000_000).await?);
-        assert!(!host.can_accept_video());
+        assert!(!host.video.is_empty());
         tokio::time::timeout(Duration::from_secs(1), async {
             let mut ready = false;
             let mut delivered = false;
@@ -918,7 +941,47 @@ mod tests {
             }
             Ok::<_, anyhow::Error>(())
         }).await??;
-        assert!(host.can_accept_video());
+        assert!(host.video.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn frames_encoded_while_a_keyframe_paces_queue_behind_it() -> Result<()> {
+        let (mut host, mut viewer) = loopback_pair().await?;
+        for id in 1..=3u32 {
+            let frame = OutboundVideoFrame {
+                meta: FrameTelemetry::full_range_hardware(2, 1920, 1080),
+                codec: VideoCodec::H264,
+                frame_id: id,
+                timestamp_us: u64::from(id) * 16_667,
+                captured_at: Instant::now(),
+                fps: 60,
+                is_keyframe: id == 1,
+                payload: Bytes::from(vec![id as u8; 30_000]),
+            };
+            assert!(host.can_accept_video());
+            assert!(host.video(frame, 4_000_000).await?, "sender refused frame {id}");
+        }
+        assert!(host.keyframe_in_flight());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut expected = 1;
+            while expected <= 3 {
+                tokio::select! {
+                    outgoing = host.next() => {
+                        ensure!(!matches!(outgoing?, Incoming::Keyframe), "sender expired a queued frame");
+                    }
+                    incoming = viewer.next() => match incoming? {
+                        Incoming::Video(frame) => {
+                            assert_eq!(frame.frame_id, expected);
+                            expected += 1;
+                        }
+                        Incoming::Keyframe => bail!("viewer lost frame {expected}"),
+                        _ => {}
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        }).await??;
         Ok(())
     }
 

@@ -97,6 +97,11 @@ impl FrameCadence {
         self.interval
     }
 
+    /// End of the current slot, where `wait_next_frame` would wake.
+    pub fn next_deadline(&self) -> Instant {
+        self.next_deadline
+    }
+
     /// Records how long the last capture-to-bitstream step took. The EMA is
     /// clamped to one frame: an over-budget encoder must not push the capture
     /// wait negative for a whole second, it just loses its head start.

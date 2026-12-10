@@ -209,6 +209,10 @@ export function App() {
   const [lastFriend, setLastFriend] = useState<string | null>(null);
   const [lastJoin, setLastJoin] = useState<{ fingerprint: string } | { code: string; endpoint: string } | null>(null);
   const pendingJoin = useRef<typeof lastJoin>(null);
+  // Rejoins made after a streaming client session broke; null when not armed.
+  const [dropRetries, setDropRetries] = useState<number | null>(null);
+  const clientPhase = useRef<string>("idle");
+  const rejoinInFlight = useRef(false);
   const [friendRequests, setFriendRequests] = useState<string[]>([]);
   const [friendInboxError, setFriendInboxError] = useState<string | null>(null);
   const [friendAccess, setFriendAccess] = useState<Record<string, boolean>>({});
@@ -356,6 +360,12 @@ export function App() {
       if (stopping.current) return;
       telemetryRevision.current += 1;
       setTelemetry(event.payload);
+      if (event.payload.role === "client") {
+        // Only a stream that was up and then broke is rejoined; a clean host stop arrives as "disconnected".
+        if (event.payload.phase === "failed" && clientPhase.current === "connected") setDropRetries(0);
+        else if (event.payload.phase === "connected") setDropRetries(null);
+        clientPhase.current = event.payload.phase;
+      }
       if (event.payload.phase === "connected") {
         if (event.payload.role === "client" && pendingJoin.current) setLastJoin(pendingJoin.current);
         setAutomaticAttempts(0);
@@ -516,6 +526,7 @@ export function App() {
     }
 
     if (!automatic) setAutoSuspended(true);
+    setDropRetries(null);
     setBusy(true);
     if (savedEndpoint) setView("hosting");
     const revision = telemetryRevision.current;
@@ -572,6 +583,7 @@ export function App() {
     if (!automatic) {
       setAutoSuspended(!device?.automatic);
       setAutomaticAttempts(0);
+      if (!rejoinInFlight.current) setDropRetries(null);
     }
     setBusy(true);
     pendingSavedJoin.current = !!device;
@@ -688,6 +700,7 @@ export function App() {
     stopping.current = true;
     setRequestedFriends([]);
     setAutoSuspended(!keepApprovedHosting);
+    setDropRetries(null);
     pendingSavedJoin.current = false;
     pendingJoin.current = null;
     telemetryRevision.current += 1;
@@ -806,6 +819,31 @@ export function App() {
       window.removeEventListener("online", connect);
     };
   }, [saved, autoSuspended, automaticAttempts, settingsOpen, qrOpen, busy, friendAction, friendAccess, requestedFriends, isSessionActive, view, config, enableStun, relayOnly, canHost]);
+
+  useEffect(() => {
+    if (dropRetries === null || dropRetries >= 3 || !lastJoin || settingsOpen || qrOpen || busy || isSessionActive || view !== "lobby") return;
+    // Saved hosts marked automatic are already retried by the effect above.
+    if ("fingerprint" in lastJoin && saved.devices.some((device) => device.role === "host"
+      && device.fingerprint === lastJoin.fingerprint && device.automatic)) return;
+    let started = false;
+    const rejoin = () => {
+      if (started || stopping.current) return;
+      started = true;
+      setDropRetries(dropRetries + 1);
+      rejoinInFlight.current = true;
+      try {
+        rejoinLastStream();
+      } finally {
+        rejoinInFlight.current = false;
+      }
+    };
+    const timer = window.setTimeout(rejoin, 1_000 * 2 ** dropRetries);
+    window.addEventListener("online", rejoin);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("online", rejoin);
+    };
+  }, [dropRetries, lastJoin, saved, settingsOpen, qrOpen, busy, isSessionActive, view]);
 
   // Scan automatically the first time the Discover tab is opened, and refresh
   // whenever the session returns to idle so the list reflects live hosts.

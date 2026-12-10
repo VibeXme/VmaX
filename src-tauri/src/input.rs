@@ -111,9 +111,7 @@ pub fn build_input_packet(seq: u64, payload: FrontendInputPayload) -> InputPacke
 pub struct HeldRemoteInputs {
     keys: std::collections::HashSet<u32>,
     buttons: std::collections::HashSet<u8>,
-    /// Highest input sequence already applied. Critical input is sent both as a
-    /// datagram (fast path) and on the reliable stream (loss recovery), so the
-    /// host must ignore the later duplicate/older copy.
+    /// Highest motion/gamepad sequence already applied from the unordered datagram lane.
     last_input_seq: Option<u64>,
     last_position_seq: Option<u64>,
     /// Last absolute viewer position, in desktop pixels.
@@ -197,6 +195,17 @@ fn hidden_cursor_turns_positions_into_movement() {
     assert_eq!(viewer_delta(Some((10, 10)), (900, 10), size), None);
 }
 
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn late_stream_release_is_not_dropped_after_newer_datagram() {
+    let mut held = HeldRemoteInputs::default();
+    held.buttons.insert(4);
+    let packet = |seq, event| InputPacket { seq, client_ts_us: 0, event };
+    held.inject(&packet(2, InputEvent::MouseMoveRel { dx: 0, dy: 0 }), None);
+    held.inject(&packet(1, InputEvent::MouseButton { button: 4, pressed: false }), None);
+    assert!(held.buttons.is_empty());
+}
+
 #[cfg(target_os = "windows")]
 pub fn desktop_point(
     x_norm: f32,
@@ -255,14 +264,14 @@ impl HeldRemoteInputs {
         packet: &InputPacket,
         bounds: Option<windows::Win32::Foundation::RECT>,
     ) -> bool {
-        if self
-            .last_input_seq
-            .is_some_and(|last| packet.seq <= last)
-        {
-            return true;
-        }
-        self.last_input_seq = Some(packet.seq);
         let event = &packet.event;
+        // Only the unordered datagram lane needs this; stream transitions must never lose to a newer datagram seq.
+        if packet.is_high_frequency_motion() || matches!(event, InputEvent::GamepadState { .. }) {
+            if self.last_input_seq.is_some_and(|last| packet.seq <= last) {
+                return true;
+            }
+            self.last_input_seq = Some(packet.seq);
+        }
         if matches!(
             event,
             InputEvent::MouseMoveAbs { .. } | InputEvent::TouchPointer { .. }

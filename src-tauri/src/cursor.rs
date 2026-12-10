@@ -15,8 +15,9 @@
 //! all of them:
 //!
 //! * [`SHAPE_COLOR`] — a plain 32-bpp BGRA bitmap with an alpha channel.
-//! * [`SHAPE_MASKED_COLOR`] — 32-bpp where alpha 0 means "invert the desktop"
-//!   and alpha 255 means "replace it" (used by some legacy and themed cursors).
+//! * [`SHAPE_MASKED_COLOR`] — 32-bpp where alpha 0 means "replace the desktop
+//!   with the RGB" and alpha 255 means "XOR the desktop with the RGB" (used by
+//!   some legacy and themed cursors).
 //! * [`SHAPE_MONOCHROME`] — the classic AND/XOR bit masks, two stacked bitmaps
 //!   of `height / 2` rows each.
 
@@ -90,8 +91,9 @@ impl PointerShape {
                 let and_bit = (and_mask >> bit) & 1;
                 let xor_bit = (xor_mask >> bit) & 1;
                 if and_bit == 1 {
-                    // AND set: the desktop shows through.
-                    return None;
+                    // AND=1/XOR=0 shows the desktop; AND=1/XOR=1 inverts it
+                    // (white with alpha 0, which `blend` turns into an XOR).
+                    return (xor_bit == 1).then_some([0xFF, 0xFF, 0xFF, 0x00]);
                 }
                 Some(if xor_bit == 1 {
                     [0xFF, 0xFF, 0xFF, 0xFF]
@@ -107,8 +109,7 @@ impl PointerShape {
             SHAPE_MASKED_COLOR => {
                 let offset = y as usize * pitch + x as usize * 4;
                 let px = self.pixels.get(offset..offset + 4)?;
-                // Alpha 0 is the documented "invert the desktop" value; pack it
-                // as a fully transparent pixel and let `composite` invert.
+                // Alpha is the mask: `blend` replaces on 0 and XORs on 0xFF.
                 Some([px[0], px[1], px[2], px[3]])
             }
             _ => None,
@@ -136,49 +137,93 @@ pub fn composite(
     source_h: u32,
     shape: &PointerShape,
 ) {
-    if dst_w == 0 || dst_h == 0 || source_w == 0 || source_h == 0 {
-        return;
-    }
-    if !shape.is_drawable() {
-        return;
-    }
     if dst.len() != dst_w as usize * dst_h as usize * 4 {
         return;
     }
+    let Some(rect) = pointer_rect(dst_w, dst_h, pointer_x, pointer_y, source_w, source_h, shape)
+    else {
+        return;
+    };
+    composite_region(
+        dst,
+        dst_w as usize * 4,
+        (0, 0),
+        rect,
+        dst_w,
+        dst_h,
+        pointer_x,
+        pointer_y,
+        source_w,
+        source_h,
+        shape,
+    );
+}
 
+/// The clipped `(x0, y0, x1, y1)` area (exclusive end) the pointer covers in a
+/// `dst_w x dst_h` frame, or `None` when nothing of it is visible.
+pub fn pointer_rect(
+    dst_w: u32,
+    dst_h: u32,
+    pointer_x: i32,
+    pointer_y: i32,
+    source_w: u32,
+    source_h: u32,
+    shape: &PointerShape,
+) -> Option<(u32, u32, u32, u32)> {
+    if dst_w == 0 || dst_h == 0 || source_w == 0 || source_h == 0 || !shape.is_drawable() {
+        return None;
+    }
     let scale_x = dst_w as f32 / source_w as f32;
     let scale_y = dst_h as f32 / source_h as f32;
-    if !scale_x.is_finite() || !scale_y.is_finite() || scale_x <= 0.0 || scale_y <= 0.0 {
+    let left = pointer_x - shape.hotspot_x;
+    let top = pointer_y - shape.hotspot_y;
+    // Rounded outwards and clipped to the frame.
+    let x0 = ((left as f32) * scale_x).floor().max(0.0);
+    let y0 = ((top as f32) * scale_y).floor().max(0.0);
+    let x1 = (((left + shape.width as i32) as f32) * scale_x)
+        .ceil()
+        .min(dst_w as f32);
+    let y1 = (((top + shape.visible_height() as i32) as f32) * scale_y)
+        .ceil()
+        .min(dst_h as f32);
+    (x1 > x0 && y1 > y0).then(|| (x0 as u32, y0 as u32, x1 as u32, y1 as u32))
+}
+
+/// [`composite`] into a buffer that holds only part of the frame: row `r` of
+/// `dst` (`pitch` bytes apart) is frame row `origin.1 + r`, starting at frame
+/// column `origin.0`. Only pixels inside `rect` (from [`pointer_rect`]) are drawn.
+pub fn composite_region(
+    dst: &mut [u8],
+    pitch: usize,
+    origin: (u32, u32),
+    rect: (u32, u32, u32, u32),
+    dst_w: u32,
+    dst_h: u32,
+    pointer_x: i32,
+    pointer_y: i32,
+    source_w: u32,
+    source_h: u32,
+    shape: &PointerShape,
+) {
+    if dst_w == 0 || dst_h == 0 || source_w == 0 || source_h == 0 || !shape.is_drawable() {
         return;
     }
-
+    let scale_x = dst_w as f32 / source_w as f32;
+    let scale_y = dst_h as f32 / source_h as f32;
     let visible_h = shape.visible_height();
     let left = pointer_x - shape.hotspot_x;
     let top = pointer_y - shape.hotspot_y;
+    let (x0, y0, x1, y1) = rect;
 
-    // Destination rectangle, rounded outwards and clipped to the frame.
-    let x0 = ((left as f32) * scale_x).floor().max(0.0) as i64;
-    let y0 = ((top as f32) * scale_y).floor().max(0.0) as i64;
-    let x1 = (((left + shape.width as i32) as f32) * scale_x)
-        .ceil()
-        .min(dst_w as f32) as i64;
-    let y1 = (((top + visible_h as i32) as f32) * scale_y)
-        .ceil()
-        .min(dst_h as f32) as i64;
-    if x1 <= x0 || y1 <= y0 {
-        return;
-    }
-
-    let row_bytes = dst_w as usize * 4;
-    for dy in y0..y1 {
+    for dy in y0.max(origin.1)..y1 {
         // Map the destination row back into shape space, nearest neighbour.
         let src_y = (((dy as f32 + 0.5) / scale_y) - top as f32).floor();
         if src_y < 0.0 || src_y >= visible_h as f32 {
             continue;
         }
         let src_y = src_y as u32;
-        let row = dy as usize * row_bytes;
-        for dx in x0..x1 {
+        let row = (dy - origin.1) as usize * pitch;
+        for dx in x0.max(origin.0)..x1 {
             let src_x = (((dx as f32 + 0.5) / scale_x) - left as f32).floor();
             if src_x < 0.0 || src_x >= shape.width as f32 {
                 continue;
@@ -186,7 +231,7 @@ pub fn composite(
             let Some(px) = shape.pixel(src_x as u32, src_y) else {
                 continue;
             };
-            let offset = row + dx as usize * 4;
+            let offset = row + (dx - origin.0) as usize * 4;
             let Some(pixel) = dst.get_mut(offset..offset + 4) else {
                 continue;
             };
@@ -198,11 +243,20 @@ pub fn composite(
 /// One cursor pixel over one frame pixel. `dst` and `src` are BGRA.
 fn blend(dst: &mut [u8], src: [u8; 4], kind: u32) {
     let alpha = src[3];
-    if kind == SHAPE_MASKED_COLOR && alpha == 0 {
-        // Documented "invert the desktop" mask pixel.
-        for channel in dst.iter_mut().take(3) {
-            *channel = 255 - *channel;
+    // DXGI masked colour: mask 0 replaces the desktop, mask 0xFF XORs it.
+    let xor = match kind {
+        SHAPE_MASKED_COLOR => alpha != 0,
+        SHAPE_MONOCHROME => alpha == 0,
+        _ => false,
+    };
+    if xor {
+        for i in 0..3 {
+            dst[i] ^= src[i];
         }
+        return;
+    }
+    if kind == SHAPE_MASKED_COLOR {
+        dst[..3].copy_from_slice(&src[..3]);
         return;
     }
     if alpha == 0 {
@@ -359,19 +413,69 @@ mod tests {
     }
 
     #[test]
-    fn masked_color_with_zero_alpha_inverts_the_desktop() {
-        let shape = PointerShape {
+    fn masked_color_mask_zero_replaces_and_mask_ff_xors() {
+        let replace = PointerShape {
             kind: SHAPE_MASKED_COLOR,
             width: 1,
             height: 1,
             pitch: 4,
             hotspot_x: 0,
             hotspot_y: 0,
-            pixels: vec![0, 0, 0, 0],
+            pixels: vec![1, 2, 3, 0],
+        };
+        let mut dst = frame(1, 1, [10, 20, 30, 255]);
+        composite(&mut dst, 1, 1, 0, 0, 1, 1, &replace);
+        assert_eq!(&dst[0..3], &[1, 2, 3]);
+
+        // Mask 0xFF with RGB 0 is the see-through area: XOR 0 changes nothing.
+        let clear = PointerShape {
+            pixels: vec![0, 0, 0, 0xFF],
+            ..replace.clone()
+        };
+        let mut dst = frame(1, 1, [10, 20, 30, 255]);
+        composite(&mut dst, 1, 1, 0, 0, 1, 1, &clear);
+        assert_eq!(&dst[0..4], &[10, 20, 30, 255]);
+
+        let invert = PointerShape {
+            pixels: vec![0xFF, 0xFF, 0xFF, 0xFF],
+            ..replace
+        };
+        let mut dst = frame(1, 1, [10, 20, 30, 255]);
+        composite(&mut dst, 1, 1, 0, 0, 1, 1, &invert);
+        assert_eq!(&dst[0..3], &[245, 235, 225]);
+    }
+
+    #[test]
+    fn monochrome_and_and_xor_set_inverts_the_desktop() {
+        let shape = PointerShape {
+            kind: SHAPE_MONOCHROME,
+            width: 1,
+            height: 2,
+            pitch: 1,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            pixels: vec![0b1000_0000, 0b1000_0000],
         };
         let mut dst = frame(1, 1, [10, 20, 30, 255]);
         composite(&mut dst, 1, 1, 0, 0, 1, 1, &shape);
-        assert_eq!(&dst[0..3], &[245, 235, 225]);
+        assert_eq!(&dst[0..4], &[245, 235, 225, 255]);
+    }
+
+    #[test]
+    fn region_composite_matches_full_frame_composite() {
+        let shape = color_shape(&[[1, 2, 3, 255], [4, 5, 6, 128]], (0, 0));
+        let mut full = frame(8, 4, [50, 60, 70, 255]);
+        composite(&mut full, 8, 4, 5, 2, 8, 4, &shape);
+        let rect = pointer_rect(8, 4, 5, 2, 8, 4, &shape).unwrap();
+        assert_eq!(rect, (5, 2, 7, 3));
+        // A 2x1 buffer with a padded pitch, holding only the pointer area.
+        let mut region = vec![0u8; 16 * 1];
+        for px in region.chunks_exact_mut(4) {
+            px.copy_from_slice(&[50, 60, 70, 255]);
+        }
+        composite_region(&mut region, 16, (5, 2), rect, 8, 4, 5, 2, 8, 4, &shape);
+        let at = (2 * 8 + 5) * 4;
+        assert_eq!(&region[..8], &full[at..at + 8]);
     }
 
     #[test]

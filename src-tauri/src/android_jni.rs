@@ -48,6 +48,9 @@ static FORCE_WEBVIEW: AtomicBool = AtomicBool::new(false);
 /// a restart is far smoother than the WebView path, but a decoder that keeps stalling is broken.
 static NATIVE_RESTARTS: AtomicU32 = AtomicU32::new(0);
 const MAX_NATIVE_RESTARTS: u32 = 2;
+/// A keyframe reached MediaCodec since the last reset. Without one no output is
+/// possible, so a missing picture is keyframe starvation, not a stalled decoder.
+static KEYFRAME_FED: AtomicBool = AtomicBool::new(false);
 const RESTART_BUDGET_REFILL: Duration = Duration::from_secs(60);
 /// Number of frames dropped because the Kotlin decoder could not keep up.
 static BACKLOG_DROPS: AtomicU64 = AtomicU64::new(0);
@@ -83,6 +86,7 @@ impl DecodeQueue {
     }
 
     fn reset_output_watchdog(&mut self) {
+        KEYFRAME_FED.store(false, Ordering::Release);
         self.native_started = None;
         self.queued_since_render = 0;
         self.backlog_since_render = 0;
@@ -90,6 +94,9 @@ impl DecodeQueue {
     }
 
     fn observe_output(&mut self, now: Instant, count_submission: bool) -> bool {
+        if !keyframe_fed() {
+            return false;
+        }
         let rendered = native_progress();
         if rendered > self.render_baseline {
             self.render_baseline = rendered;
@@ -273,6 +280,10 @@ pub fn reset_route() {
     reset_surface_decoder();
 }
 
+pub fn keyframe_fed() -> bool {
+    KEYFRAME_FED.load(Ordering::Acquire)
+}
+
 /// Consume a pending key-frame request.
 pub fn take_keyframe_request() -> bool {
     NEEDS_KEYFRAME.swap(false, Ordering::AcqRel)
@@ -308,6 +319,7 @@ pub fn submit_video_frame(frame: &ReassembledFrame) -> FrameRoute {
     };
 
     let superseded = queue.producer.superseded_frames();
+    let keyframe = frame.is_keyframe;
     if !queue.producer.push(buffered) {
         BACKLOG_DROPS.fetch_add(1, Ordering::Relaxed);
         let wedged = queue.observe_output(Instant::now(), false);
@@ -320,6 +332,9 @@ pub fn submit_video_frame(frame: &ReassembledFrame) -> FrameRoute {
 
     if queue.producer.superseded_frames() != superseded {
         BACKLOG_DROPS.fetch_add(1, Ordering::Relaxed);
+    }
+    if keyframe {
+        KEYFRAME_FED.store(true, Ordering::Release);
     }
     let wedged = queue.observe_output(Instant::now(), true);
     let signal = Arc::clone(&queue.signal);
@@ -358,6 +373,7 @@ fn force_webview() -> bool {
     }
     if NATIVE_RESTARTS.fetch_add(1, Ordering::Relaxed) < MAX_NATIVE_RESTARTS {
         call_decoder("restartDecoder");
+        KEYFRAME_FED.store(false, Ordering::Release);
         NEEDS_KEYFRAME.store(true, Ordering::Release);
         tracing::warn!("MediaCodec stalled; restarting it");
         return false;

@@ -192,7 +192,8 @@ pub mod win {
         MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_VERSION,
         MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
         MFNominalRange_0_255, MFSTARTUP_NOSOCKET, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
-        MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+        MF_TRANSFORM_ASYNC, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_ENUM_HARDWARE_URL_Attribute,
         MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
         MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO,
         MFTEnumEx, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
@@ -1520,13 +1521,12 @@ pub mod win {
                 guidSubtype: out_subtype,
             };
 
+            // Asynchronous MFTs (every vendor hardware encoder) are not
+            // enumerated: `encode` drives the transform synchronously.
             let flags = if software_only {
                 MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER
             } else {
-                MFT_ENUM_FLAG_HARDWARE
-                    | MFT_ENUM_FLAG_ASYNCMFT
-                    | MFT_ENUM_FLAG_SYNCMFT
-                    | MFT_ENUM_FLAG_SORTANDFILTER
+                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER
             };
 
             let mut activates_ptr: *mut Option<IMFActivate> = core::ptr::null_mut();
@@ -1557,14 +1557,25 @@ pub mod win {
                 let Ok(mft) = (unsafe { act.ActivateObject::<IMFTransform>() }) else {
                     continue;
                 };
+                let attributes = unsafe { mft.GetAttributes() }.ok();
+                // A locked async MFT rejects every synchronous call; skip it
+                // instead of failing configuration.
+                let is_async = attributes.as_ref().is_some_and(|attributes| {
+                    unsafe { attributes.GetUINT32(&MF_TRANSFORM_ASYNC) }.is_ok_and(|v| v != 0)
+                });
                 // The low-latency attribute belongs to the transform and is
                 // only read before the media types are negotiated, so it is
                 // requested here rather than inside `configure_mft`.
-                let low_latency_attribute = unsafe { mft.GetAttributes() }
-                    .map(|attributes| unsafe { attributes.SetUINT32(&MF_LOW_LATENCY, 1) }.is_ok())
-                    .unwrap_or(false);
-                if Self::configure_mft(&mft, width, height, fps, bitrate_bps, out_subtype).is_ok() {
-                    chosen = Some((mft, !software_only, low_latency_attribute));
+                let low_latency_attribute = attributes.as_ref().is_some_and(|attributes| {
+                    unsafe { attributes.SetUINT32(&MF_LOW_LATENCY, 1) }.is_ok()
+                });
+                if !is_async
+                    && Self::configure_mft(&mft, width, height, fps, bitrate_bps, out_subtype)
+                        .is_ok()
+                {
+                    let is_hardware =
+                        unsafe { act.GetStringLength(&MFT_ENUM_HARDWARE_URL_Attribute) }.is_ok();
+                    chosen = Some((mft, is_hardware, low_latency_attribute));
                     break;
                 }
                 let _ = unsafe { act.ShutdownObject() };
@@ -1628,11 +1639,7 @@ pub mod win {
                 VideoCodec::H264 => "H.264",
                 VideoCodec::Av1 => "AV1",
             };
-            let mode_label = if software_only {
-                "Software"
-            } else {
-                "Hardware"
-            };
+            let mode_label = if is_hardware { "Hardware" } else { "Software" };
             let pipeline_label = format!(
                 "{mode_label} {codec_label} {width}x{height} 4:2:0 Full Range (Opus Audio) - {}",
                 latency.label()

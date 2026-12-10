@@ -169,7 +169,8 @@ impl ConnectionPath {
 
 fn keyframe_is_draining(sent: Option<Instant>) -> bool {
     // A single large keyframe may briefly fill the queue on an otherwise healthy path.
-    sent.is_some_and(|instant| instant.elapsed() < Duration::from_millis(100))
+    // The video loop clears `sent` once the keyframe has left; this only bounds a stuck drain.
+    sent.is_some_and(|instant| instant.elapsed() < KEYFRAME_SEND_DEADLINE)
 }
 
 #[derive(Debug, Error)]
@@ -2108,6 +2109,9 @@ fn now_monotonic_us() -> u64 {
 struct VideoSyncRequest {
     waiting_for_keyframe: bool,
     last_sent: Option<Instant>,
+    /// A request already went out during the current wait.
+    repeat: bool,
+    rtt: Duration,
 }
 
 impl VideoSyncRequest {
@@ -2116,9 +2120,21 @@ impl VideoSyncRequest {
         self.retry_at(Instant::now(), ctrl_tx);
     }
 
+    fn keyframe_received(&mut self) {
+        self.waiting_for_keyframe = false;
+        self.repeat = false;
+    }
+
     fn retry_at(&mut self, now: Instant, ctrl_tx: &mpsc::Sender<ControlMessage>) {
+        // A repeat waits until the first IDR could have arrived: the request and
+        // the IDR each cross the link once, plus encode, pacing and jitter.
+        let interval = if self.repeat {
+            PLI_INTERVAL.max(self.rtt * 3 / 2 + Duration::from_millis(100))
+        } else {
+            PLI_INTERVAL
+        };
         if self.waiting_for_keyframe
-            && allow_keyframe_request(self.last_sent, now)
+            && self.last_sent.is_none_or(|last| now.saturating_duration_since(last) >= interval)
             && ctrl_tx.try_send(ControlMessage::RequestKeyframe {
                 last_good_frame_id: None,
                 reason: "video frame missing, corrupt, or superseded".into(),
@@ -2126,6 +2142,7 @@ impl VideoSyncRequest {
         {
             tracing::info!("keyframe requested: video frame missing, corrupt, or superseded");
             self.last_sent = Some(now);
+            self.repeat = true;
         }
     }
 }
@@ -2339,14 +2356,20 @@ fn handle_video_outcome(
             let keyframe = frame.is_keyframe;
             if keyframe {
                 tracing::info!(frame_id = frame.frame_id, bytes = frame.payload.len(), "keyframe received");
-                sync.waiting_for_keyframe = false;
+                sync.keyframe_received();
+            } else if dropped_frames > 0 {
+                sync.lost_reference(ctrl_tx);
+            }
+            // The decoder lacks this delta's reference; feeding it only corrupts the picture.
+            if !keyframe && sync.waiting_for_keyframe {
+                return;
             }
             let overflow = queue_received_video(latest_video, event_tx, frame);
             if overflow {
                 counters.video_frames_dropped.fetch_add(1, Ordering::Relaxed);
-            }
-            if !keyframe && (overflow || dropped_frames > 0) {
-                sync.lost_reference(ctrl_tx);
+                if !keyframe {
+                    sync.lost_reference(ctrl_tx);
+                }
             }
         }
         Ok(ReassembleOutcome::DroppedNeedKeyframe { dropped_frames }) => {
@@ -2596,8 +2619,8 @@ async fn run_quic_multiplex_loop(
     let dgram_task = tokio::spawn(async move {
         let latest_video = LatestVideo::default();
         let mut reassembler = VideoReassembler::new(jitter_window);
-        // NACK repair is off: simulated links (repair_sim) show FEC parity
-        // delivers more frames, and in-order hold only adds delay.
+        // NACK repair is off. repair_sim (decodable frames, keyframe requests, latency) shows no gain
+        // at 120 ms/1% loss and +12 points decodable at 80 ms/3% for +15-35 ms mean latency.
         // shortcut: repair path kept but disabled, re-enable only if a lossy-link test proves a gain.
         // reassembler.enable_retransmit();
         let mut rtt = dgram_conn.rtt();
@@ -2605,7 +2628,8 @@ async fn run_quic_multiplex_loop(
         let (delta, keyframe) = video_reassembly_windows(jitter_window, rtt, variation);
         reassembler.set_jitter_windows(delta, keyframe);
         let mut next_rtt_sample = Instant::now() + Duration::from_millis(100);
-        let mut video_sync = VideoSyncRequest::default();
+        let mut next_drop_log = Instant::now() + Duration::from_secs(1);
+        let mut video_sync = VideoSyncRequest { rtt, ..Default::default() };
         // Only the receiving client samples arrival times.  The host emits no
         // feedback reports of its own.
         let mut feedback_builder = (role == SessionRole::Client)
@@ -2627,6 +2651,7 @@ async fn run_quic_multiplex_loop(
                         let measured_rtt = dgram_conn.rtt();
                         variation = variation * 3 / 4 + rtt.abs_diff(measured_rtt) / 4;
                         rtt = measured_rtt;
+                        video_sync.rtt = rtt;
                         let (delta, keyframe) = video_reassembly_windows(jitter_window, rtt, variation);
                         reassembler.set_jitter_windows(delta, keyframe);
                         next_rtt_sample = now + Duration::from_millis(100);
@@ -2647,6 +2672,11 @@ async fn run_quic_multiplex_loop(
                     send_video_nacks(&dgram_conn, &mut reassembler, now, rtt);
                 }
                 _ = feedback_tick.tick() => {
+                    if role == SessionRole::Client && Instant::now() >= next_drop_log {
+                        let (shards, missing) = reassembler.data_shard_counts();
+                        tracing::info!(shards, missing, superseded = reassembler.superseded, expired = reassembler.expired, rtt_ms = rtt.as_millis() as u64, "video reassembly");
+                        next_drop_log = Instant::now() + Duration::from_secs(1);
+                    }
                     let expired = reassembler.evict_expired();
                     if expired > 0 {
                         dgram_counters.video_frames_dropped.fetch_add(u64::from(expired), Ordering::Relaxed);
@@ -2825,6 +2855,8 @@ async fn run_quic_multiplex_loop(
         });
     let mut last_feedback: Option<Instant> = None;
     let mut gcc_decision: Option<BitrateDecision> = None;
+    // Any severe GCC verdict since the last telemetry tick; the latest decision alone is usually a cooldown.
+    let mut gcc_severe = false;
     let mut live_fec_group = config.fec_group_size;
     let pacer = crate::transport::PacedSender::spawn_with_stats(
         conn.clone(),
@@ -2921,32 +2953,38 @@ async fn run_quic_multiplex_loop(
                 pacer.set_rate_bps(crate::transport::paced_wire_rate(
                     target_bitrate, adaptive_fec.current().parity_permille(),
                 ));
-                let dynamic_cap = if keyframe_is_draining(last_keyframe_sent) {
-                    MAX_QUEUED_DELTA_BYTES
-                } else {
-                    pending_video_cap(target_bitrate as usize, frame.fps, conn.rtt(), direct, recovery_allowance)
-                };
+                let normal_cap = pending_video_cap(target_bitrate as usize, frame.fps, conn.rtt(), direct, recovery_allowance);
+                // The drain ends once the keyframe's remainder no longer delays a new delta.
+                if queued < normal_cap / 2 {
+                    last_keyframe_sent = None;
+                }
+                let draining = keyframe_is_draining(last_keyframe_sent);
+                let dynamic_cap = if draining { MAX_QUEUED_DELTA_BYTES } else { normal_cap };
                 // Publish the queue before deciding anything: the capture loop
                 // uses it to stop producing frames that would be dropped here.
                 overrides
                     .backlog
                     .note_quic_bytes(QUIC_DATAGRAM_BUFFER_BYTES.saturating_sub(conn.datagram_send_buffer_space()) as u64);
-                overrides.backlog.set_cap_bytes(dynamic_cap);
+                // Capture keeps skipping slots while a keyframe drains, so no delta expires behind it.
+                overrides.backlog.set_cap_bytes(if draining { normal_cap / 2 } else { normal_cap });
+                let mut pacer_dropped = || {
+                    let errors = pacer.stats().send_errors;
+                    let dropped = errors > last_pacer_errors;
+                    last_pacer_errors = errors;
+                    dropped
+                };
+                // A frame the pacer dropped or cut is a missing reference for every later delta.
+                if pacer_dropped() && !frame.is_keyframe {
+                    video_recovery.request_keyframe(&event_tx, "pacer dropped a reference frame");
+                }
                 let gap = last_video_frame.is_some_and(|id| id.wrapping_add(1) != frame.frame_id);
-                let delta_send_deadline = max_capture_queue_age(frame.fps);
+                // A keyframe, requested or not, may take longer to encode and serialize.
                 let max_frame_age = if frame.is_keyframe {
                     KEYFRAME_SEND_DEADLINE
                 } else {
-                    delta_send_deadline
+                    max_capture_queue_age(frame.fps)
                 };
-                // A recovery keyframe may take longer to encode and serialize.
-                // Give it the full keyframe budget so recovery can make progress.
-                let max_capture_age = if video_recovery.awaiting_keyframe {
-                    max_frame_age
-                } else {
-                    delta_send_deadline
-                };
-                let stale = frame.captured_at.elapsed() > max_capture_age;
+                let stale = frame.captured_at.elapsed() > max_frame_age;
                 if stale || !frame.is_keyframe && (video_recovery.awaiting_keyframe || gap || queued >= dynamic_cap) {
                     video_recovery.request_keyframe(&event_tx, "video queue lost a reference frame");
                     continue;
@@ -3009,9 +3047,14 @@ async fn run_quic_multiplex_loop(
                     );
                 if complete {
                     retransmit_cache.store(u64::from(frame.frame_id), cached, Instant::now());
+                    // An earlier frame failed to send meanwhile, so this delta is built on a missing frame.
+                    if pacer_dropped() && !frame.is_keyframe {
+                        video_recovery.request_keyframe(&event_tx, "pacer failed to send a reference frame");
+                    }
                     if frame.is_keyframe {
                         last_keyframe_sent = Some(Instant::now());
                         video_recovery.accepted_keyframe();
+                        overrides.backlog.set_cap_bytes(normal_cap / 2);
                     }
                     last_video_frame = Some(frame.frame_id);
                     counters.video_frames_tx.fetch_add(1, Ordering::Relaxed);
@@ -3102,6 +3145,7 @@ async fn run_quic_multiplex_loop(
                             now,
                         );
                     }
+                    gcc_severe |= decision.state == CongestionState::SevereCongestion;
                     gcc_decision = Some(decision);
 
                     let action = recovery.on_feedback(
@@ -3196,14 +3240,28 @@ async fn run_quic_multiplex_loop(
                 let (ceiling, fixed) = overrides.bitrate_policy();
                 // A full send queue means the path cannot carry the bitrate, even when
                 // RTT still looks normal. Treat it as congestion so the bitrate drops.
-                let congested = path_loss_permille > 20 || decision.loss_pct > 2.0
-                    || qstats.path.rtt > qstats.path.min_rtt + Duration::from_millis(25)
-                    || overrides.backlog.saturated();
+                // With fresh feedback, GCC's delay gradient judges queueing and only loss
+                // beyond the FEC parity counts: 5G srtt sits far above its all-time minimum.
+                let congested = (if feedback_fresh {
+                    gcc_severe
+                        || decision.loss_pct * 10.0 > f64::from(adaptive_fec.current().parity_permille().max(20))
+                } else {
+                    path_loss_permille > 20 || decision.loss_pct > 2.0
+                        || qstats.path.rtt > qstats.path.min_rtt * 2 + Duration::from_millis(25)
+                }) || (!keyframe_is_draining(last_keyframe_sent) && overrides.backlog.saturated());
+                gcc_severe = false;
+                // GCC's estimate caps the stepper so its cuts land at once; the stepper still paces climbs.
+                let rate_ceiling = if feedback_fresh && !fixed {
+                    ceiling.min(gcc.current_bitrate_bps().max(crate::congestion::DEFAULT_MIN_BITRATE_BPS))
+                } else {
+                    ceiling
+                };
                 if role == SessionRole::Host && fixed_yields(fixed, congested, reported_target, ceiling) {
-                    decision.target_bitrate_bps = stream_rate.update(Instant::now(), reported_target, ceiling, stream_codec, congested);
+                    decision.target_bitrate_bps = stream_rate.update(Instant::now(), reported_target, rate_ceiling, stream_codec, congested);
                     decision.encoder_reconfigure_recommended = decision.target_bitrate_bps != reported_target;
                     if decision.encoder_reconfigure_recommended {
                         decision.reason = if reported_target > ceiling { "upload or viewer limit" }
+                            else if reported_target > rate_ceiling { "bandwidth estimate" }
                             else if congested { "sustained congestion" }
                             else { "stable link" }.into();
                     }
@@ -3297,6 +3355,16 @@ async fn run_raw_udp_loop(
     let mut min_rtt = Duration::from_millis(100);
     let mut last_peer_seen = Instant::now();
     let mut recv_buf = vec![0u8; 4096];
+    let socket = Arc::new(socket);
+    // Video is paced on its own task so a frame never holds up input, audio or control.
+    let (raw_video_tx, mut raw_video_rx) = mpsc::channel::<(Vec<Bytes>, u32, Duration)>(4);
+    let video_socket = Arc::clone(&socket);
+    let video_backlog = overrides.backlog.clone();
+    tokio::spawn(async move {
+        while let Some((packets, rate_bps, spread)) = raw_video_rx.recv().await {
+            video_backlog.note_raw_packets(pace_raw_video(&video_socket, &packets, rate_bps, spread).await);
+        }
+    });
 
     loop {
         tokio::select! {
@@ -3329,6 +3397,7 @@ async fn run_raw_udp_loop(
                                         if now >= *client_ts_us {
                                             let rtt = Duration::from_micros((now - *client_ts_us).max(100));
                                             last_rtt = rtt;
+                                            video_sync.rtt = rtt;
                                             if rtt < min_rtt {
                                                 min_rtt = rtt;
                                             }
@@ -3413,14 +3482,14 @@ async fn run_raw_udp_loop(
                         continue;
                     }
                 };
-                let mut sent_video_packets = 0;
-                for pkt in packets {
-                    if socket.send(&pkt).await.is_ok() {
-                        sent_video_packets += 1;
-                    }
+                let rate = crate::transport::paced_wire_rate(
+                    overrides.target_bitrate(reported_target),
+                    if fec_group == 0 { 0 } else { 1000 / u16::from(fec_group) },
+                );
+                let spread = crate::transport::frame_budget(frame.fps) * 3 / 5;
+                if raw_video_tx.send((packets, rate, spread)).await.is_ok() {
+                    counters.video_frames_tx.fetch_add(1, Ordering::Relaxed);
                 }
-                overrides.backlog.raw_video_packets.fetch_add(sent_video_packets, Ordering::Relaxed);
-                counters.video_frames_tx.fetch_add(1, Ordering::Relaxed);
             }
             Some(audio) = audio_rx.recv() => {
                 let bytes = audio.encode();
@@ -3430,7 +3499,20 @@ async fn run_raw_udp_loop(
             }
             Some(input) = input_rx.recv() => {
                 let bytes = input.encode();
-                if socket.send(&bytes).await.is_ok() {
+                // A lost release leaves the key held on the host. Only releases are repeated:
+                // the host injects every transition copy, and a repeated press types twice.
+                // shortcut: a burst that drops all three copies still sticks the key; add a host-side release watchdog if that shows up.
+                let release = matches!(
+                    input.event,
+                    crate::protocol::InputEvent::Key { pressed: false, .. }
+                        | crate::protocol::InputEvent::MouseButton { pressed: false, .. }
+                        | crate::protocol::InputEvent::TouchPointer { action: crate::protocol::TouchAction::Up, .. }
+                );
+                let mut sent = false;
+                for _ in 0..if release { 3 } else { 1 } {
+                    sent |= socket.send(&bytes).await.is_ok();
+                }
+                if sent {
                     counters.input_events_tx.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -3493,7 +3575,8 @@ async fn run_raw_udp_loop(
                 }
                 overrides.apply_bitrate_policy(&mut decision);
                 let (ceiling, fixed) = overrides.bitrate_policy();
-                let congested = decision.loss_pct > 2.0 || decision.rtt_ms > decision.min_rtt_ms + 25.0;
+                // srtt above the all-time minimum is normal on cellular; only a doubling is queueing.
+                let congested = decision.loss_pct > 2.0 || decision.rtt_ms > decision.min_rtt_ms * 2.0 + 25.0;
                 if role == SessionRole::Host && fixed_yields(fixed, congested, reported_target, ceiling) {
                     decision.target_bitrate_bps = stream_rate.update(Instant::now(), reported_target, ceiling, stream_codec, congested);
                     decision.encoder_reconfigure_recommended = decision.target_bitrate_bps != reported_target;
@@ -3523,6 +3606,28 @@ async fn run_raw_udp_loop(
             }
         }
     }
+}
+
+/// Datagrams sent back to back between pacing sleeps; Windows timers are too coarse for one sleep per packet.
+const RAW_VIDEO_BURST: usize = 16;
+
+/// Sends one frame at `rate_bps` in short bursts, finishing within `spread` so it
+/// never runs into the next frame. Returns the datagrams that left.
+async fn pace_raw_video(socket: &UdpSocket, packets: &[Bytes], rate_bps: u32, spread: Duration) -> u64 {
+    let start = tokio::time::Instant::now();
+    let mut sent_bytes = 0u64;
+    let mut sent = 0;
+    for burst in packets.chunks(RAW_VIDEO_BURST) {
+        let due = Duration::from_secs_f64(sent_bytes as f64 * 8.0 / f64::from(rate_bps.max(1)));
+        tokio::time::sleep_until(start + due.min(spread)).await;
+        for packet in burst {
+            sent_bytes += packet.len() as u64;
+            if socket.send(packet).await.is_ok() {
+                sent += 1;
+            }
+        }
+    }
+    sent
 }
 
 async fn send_framed_control(
@@ -3606,7 +3711,7 @@ mod tests {
     #[test]
     fn video_sync_retries_at_two_hundred_ms_until_recovered() {
         let (tx, mut rx) = mpsc::channel(1);
-        let mut sync = VideoSyncRequest { waiting_for_keyframe: true, last_sent: None };
+        let mut sync = VideoSyncRequest { waiting_for_keyframe: true, ..Default::default() };
         let now = Instant::now();
         sync.retry_at(now, &tx);
         assert!(matches!(rx.try_recv(), Ok(ControlMessage::RequestKeyframe { last_good_frame_id: None, .. })));
@@ -3617,6 +3722,71 @@ mod tests {
         sync.waiting_for_keyframe = false;
         sync.retry_at(now + PLI_INTERVAL * 2, &tx);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn video_sync_repeats_only_after_the_keyframe_round_trip() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let ms = Duration::from_millis;
+        let mut sync = VideoSyncRequest { rtt: ms(120), ..Default::default() };
+        let now = Instant::now();
+        sync.lost_reference(&tx);
+        assert!(rx.try_recv().is_ok());
+        // 120 ms RTT: the IDR cannot be back at 200 ms, so no duplicate yet.
+        sync.retry_at(now + ms(279), &tx);
+        assert!(rx.try_recv().is_err());
+        sync.retry_at(now + ms(281), &tx);
+        assert!(rx.try_recv().is_ok());
+        // After the keyframe, the next loss is asked for on the short interval again.
+        sync.keyframe_received();
+        sync.waiting_for_keyframe = true;
+        sync.retry_at(now + ms(481), &tx);
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn deltas_are_not_decoded_while_waiting_for_a_keyframe() {
+        let (events, _rx) = mpsc::unbounded_channel();
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
+        let pending = LatestVideo::default();
+        let counters = SessionCounters::default();
+        let mut sync = VideoSyncRequest::default();
+        let frame = |frame_id, is_keyframe| ReassembledFrame {
+            frame_id,
+            codec: VideoCodec::H264 as u8,
+            timestamp_us: 0,
+            is_keyframe,
+            fec_recovered_shards: 0,
+            payload: Bytes::from_static(b"frame"),
+            meta: crate::telemetry::FrameTelemetry::full_range_hardware(0, 1920, 1080),
+        };
+        let deliver = |frame: ReassembledFrame, dropped_frames: u32, sync: &mut VideoSyncRequest| {
+            let outcome = Ok(ReassembleOutcome::Completed { frame, dropped_frames });
+            handle_video_outcome(outcome, &pending, sync, &counters, &events, &ctrl_tx, None);
+        };
+        deliver(frame(1, true), 0, &mut sync);
+        // Frame 2 was lost: 3 reveals it and, like 4, has no reference to decode against.
+        deliver(frame(3, false), 1, &mut sync);
+        deliver(frame(4, false), 0, &mut sync);
+        assert!(ctrl_rx.try_recv().is_ok());
+        deliver(frame(5, true), 0, &mut sync);
+        deliver(frame(6, false), 0, &mut sync);
+        let ids: Vec<u32> = pending.lock().unwrap().iter().map(|f| f.frame_id).collect();
+        assert_eq!(ids, [5, 6]);
+    }
+
+    #[tokio::test]
+    async fn raw_video_is_paced_but_finishes_within_its_spread() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sender.connect(receiver.local_addr().unwrap()).await.unwrap();
+        let packets = vec![Bytes::from(vec![0u8; 1_200]); 64];
+        let start = Instant::now();
+        // At 4.8 Mbps the last burst is due at 96 ms; the 30 ms spread caps it.
+        let sent = pace_raw_video(&sender, &packets, 4_800_000, Duration::from_millis(30)).await;
+        let elapsed = start.elapsed();
+        assert_eq!(sent, 64);
+        assert!(elapsed >= Duration::from_millis(30) && elapsed < Duration::from_millis(90), "{elapsed:?}");
     }
 
     use crate::protocol::{AudioCodec, AudioPacketHeader, InputEvent, VideoCodec, audio_flags};
@@ -4568,7 +4738,7 @@ fn retransmit_cache_resends_flagged_copies_of_requested_shards() {
 #[cfg(test)]
 mod repair_sim {
     use super::*;
-    use crate::protocol::{ReassembleOutcome, VideoNack, VideoReassembler, packetize_video_frame};
+    use crate::protocol::{VideoNack, VideoReassembler, packetize_video_frame};
     use std::collections::BTreeMap;
 
     struct Rng(u64);
@@ -4584,6 +4754,8 @@ mod repair_sim {
     enum Ev {
         Video(Bytes),
         Nack(VideoNack),
+        /// A client keyframe request reaching the host.
+        Pli,
     }
 
     pub struct Link {
@@ -4595,20 +4767,28 @@ mod repair_sim {
     #[derive(Debug)]
     pub struct Result {
         pub sent: u32,
+        /// Frames handed to the decoder with their reference chain intact.
         pub delivered: u32,
+        /// Keyframe requests the client sent.
+        pub requests: u32,
         pub nacks: u32,
         pub resent: u32,
+        /// Mean time from a frame's send to its hand-off to the decoder.
+        pub latency: Duration,
     }
 
+    /// Drives the real client path (reassembler, `handle_video_outcome`,
+    /// `VideoSyncRequest`) and models the host answering a request with an IDR.
     pub fn run(link: &Link, seconds: u64, bitrate_bps: u64, repair: bool, fec_group: u8) -> Result {
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-        let mut chance = |p: f64, rng: &mut Rng| rng.unit() < p;
-        let mut one_way = |rng: &mut Rng| {
+        let chance = |p: f64, rng: &mut Rng| rng.unit() < p;
+        let one_way = |rng: &mut Rng| {
             link.rtt / 2 + Duration::from_secs_f64(link.jitter.as_secs_f64() * rng.unit())
         };
         let window = (Duration::from_millis(30).max(link.rtt / 2) + link.jitter * 2)
             .min(Duration::from_millis(140));
         let mut reasm = VideoReassembler::new(window);
+        reasm.set_jitter_windows(window, KEYFRAME_SEND_DEADLINE);
         if repair {
             reasm.enable_retransmit();
         }
@@ -4616,14 +4796,22 @@ mod repair_sim {
         let mut cache = RetransmitCache::default();
         let mut queue: BTreeMap<(Instant, u64), Ev> = BTreeMap::new();
         let mut seq = 0u64;
-        let mut res = Result { sent: 0, delivered: 0, nacks: 0, resent: 0 };
+        let mut res = Result { sent: 0, delivered: 0, requests: 0, nacks: 0, resent: 0, latency: Duration::ZERO };
+
+        let latest = LatestVideo::default();
+        let counters = SessionCounters::default();
+        let (events, _) = mpsc::unbounded_channel();
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(64);
+        let mut sync = VideoSyncRequest { rtt: link.rtt, ..Default::default() };
+        let mut idr_requested = false;
+        let mut last_remote_pli = None;
 
         let interval = Duration::from_secs_f64(1.0 / 60.0);
         let frame_bytes = (bitrate_bps / 8 / 60) as usize;
         let start = Instant::now();
         let end = start + Duration::from_secs(seconds);
         let mut next_frame = start;
-        let mut next_nack = start;
+        let mut next_tick = start;
         let mut frame_id = 0u32;
 
         loop {
@@ -4635,14 +4823,9 @@ mod repair_sim {
                 }
                 match queue.remove(&(at, key)).unwrap() {
                     Ev::Video(datagram) => {
-                        if let Ok(outcome) = reasm.push_datagram(&datagram) {
-                            if let ReassembleOutcome::Completed { .. } = outcome {
-                                res.delivered += 1;
-                            }
-                        }
-                        while let Some(ReassembleOutcome::Completed { .. }) = reasm.take_ready() {
-                            res.delivered += 1;
-                        }
+                        let outcome = reasm.push_datagram(&datagram);
+                        handle_video_outcome(outcome, &latest, &mut sync, &counters, &events, &ctrl_tx, None);
+                        drain_held_video(&mut reasm, &latest, &mut sync, &counters, &events, &ctrl_tx, None);
                     }
                     Ev::Nack(nack) => {
                         for datagram in cache.resend(&nack, now) {
@@ -4654,12 +4837,30 @@ mod repair_sim {
                             }
                         }
                     }
+                    Ev::Pli => {
+                        if allow_keyframe_request(last_remote_pli, now) {
+                            last_remote_pli = Some(now);
+                            idr_requested = true;
+                        }
+                    }
                 }
             }
-            // Send the next frame.
+            // The decoder takes every frame the client handed over.
+            for frame in latest.lock().unwrap().drain(..) {
+                res.delivered += 1;
+                res.latency += now.saturating_duration_since(start + interval * frame.frame_id);
+            }
+            // Keyframe requests ride the reliable control stream.
+            while ctrl_rx.try_recv().is_ok() {
+                res.requests += 1;
+                seq += 1;
+                queue.insert((now + one_way(&mut rng), seq), Ev::Pli);
+            }
+            // Send the next frame; CBR VBV holds an IDR to about two frame budgets.
             if now >= next_frame && now < end {
-                let payload = vec![frame_id as u8; frame_bytes];
-                let packets = packetize_video_frame(frame_id, 0, frame_id == 0, &payload, 1_200, fec_group).unwrap();
+                let keyframe = frame_id == 0 || std::mem::take(&mut idr_requested);
+                let payload = vec![frame_id as u8; if keyframe { frame_bytes * 2 } else { frame_bytes }];
+                let packets = packetize_video_frame(frame_id, 0, keyframe, &payload, 1_200, fec_group).unwrap();
                 if repair {
                     cache.store(u64::from(frame_id), packets.clone(), now);
                 }
@@ -4674,8 +4875,12 @@ mod repair_sim {
                 frame_id += 1;
                 next_frame += interval;
             }
-            // Ask for repairs.
-            if repair && now >= next_nack && now < end + Duration::from_millis(200) {
+            // The client's feedback tick: expiry, held frames, repairs, request retries.
+            if now >= next_tick && now < end + Duration::from_millis(200) {
+                if reasm.evict_expired() > 0 {
+                    sync.lost_reference(&ctrl_tx);
+                }
+                drain_held_video(&mut reasm, &latest, &mut sync, &counters, &events, &ctrl_tx, None);
                 for nack in reasm.nack_requests(now, retry_after) {
                     res.nacks += 1;
                     if !chance(link.loss, &mut rng) {
@@ -4684,12 +4889,13 @@ mod repair_sim {
                         queue.insert((at, seq), Ev::Nack(nack));
                     }
                 }
-                next_nack = now + Duration::from_millis(5);
+                sync.retry_at(now, &ctrl_tx);
+                next_tick = now + Duration::from_millis(5);
             }
             if now >= end && queue.is_empty() {
                 break;
             }
-            let mut wake = [next_frame, next_nack].into_iter().filter(|_| now < end).min().unwrap_or(end);
+            let mut wake = [next_frame, next_tick].into_iter().filter(|_| now < end).min().unwrap_or(end);
             if let Some((&(at, _), _)) = queue.first_key_value() {
                 wake = wake.min(at);
             }
@@ -4700,6 +4906,7 @@ mod repair_sim {
                 break;
             }
         }
+        res.latency /= res.delivered.max(1);
         res
     }
 
@@ -4707,12 +4914,14 @@ mod repair_sim {
         let r = run(&link, 4, 25_000_000, repair, fec_group());
         let pct = 100.0 * f64::from(r.delivered) / f64::from(r.sent.max(1));
         eprintln!(
-            "{name:<10} repair={repair:<5} rtt={:>3}ms loss={:.1}% jitter={:>2}ms -> delivered {}/{} frames ({pct:.1}%), nacks={}, resent={}",
+            "{name:<10} repair={repair:<5} rtt={:>3}ms loss={:.1}% jitter={:>2}ms -> decodable {}/{} frames ({pct:.1}%), keyframe requests={}, latency={:.1}ms, nacks={}, resent={}",
             link.rtt.as_millis(),
             link.loss * 100.0,
             link.jitter.as_millis(),
             r.delivered,
             r.sent,
+            r.requests,
+            r.latency.as_secs_f64() * 1000.0,
             r.nacks,
             r.resent,
         );

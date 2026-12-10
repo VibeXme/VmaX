@@ -472,7 +472,7 @@ export function useVmaXConfig() {
       },
       network: {
         ...prev.network,
-        protocol: "quic",
+        protocol: "auto",
         fecRedundancyPct: prev.network.fecRedundancyPct || 5,
       },
     }));
@@ -492,7 +492,7 @@ export function useVmaXConfig() {
       },
       network: {
         ...prev.network,
-        protocol: "quic",
+        protocol: "auto",
         fecRedundancyPct: Math.max(12, prev.network.fecRedundancyPct),
         packetWindowMs: Math.max(45, prev.network.packetWindowMs),
       },

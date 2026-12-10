@@ -20,7 +20,8 @@ pub async fn select(endpoints: Vec<String>) -> Option<String> {
     let mut checks = tokio::task::JoinSet::new();
     for (priority, endpoint) in endpoints.into_iter().enumerate() {
         checks.spawn(async move {
-            let rtt = timeout(Duration::from_secs(2), check_inner(&endpoint))
+            // Setup alone is ~12 sequential RTTs (two TLS+WS dials, room, agree, 3 samples); allow far relays.
+            let rtt = timeout(Duration::from_secs(6), check_inner(&endpoint))
                 .await
                 .ok()?
                 .ok()?;

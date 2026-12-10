@@ -1003,7 +1003,11 @@ export function StreamViewer({
      */
     const requestSyncKeyframe = (reason: string, lastGoodFrameId: number | null = null) => {
       const now = performance.now();
-      if (now - lastKeyframeReqMs < KEYFRAME_REQUEST_COOLDOWN_MS) {
+      // An IDR needs RTT + encode + transfer to land; re-asking sooner only stacks more IDRs.
+      const cooldown = awaitingKeyframe && lastGoodFrameId === null
+        ? Math.min(1000, Math.max(500, 2 * (watchdogNetwork.current.pingMs || 100) + 150))
+        : KEYFRAME_REQUEST_COOLDOWN_MS;
+      if (now - lastKeyframeReqMs < cooldown) {
         return;
       }
       lastKeyframeReqMs = now;
@@ -1034,6 +1038,8 @@ export function StreamViewer({
       receivedFirstFrame = false;
       setPlayback(null);
       setHasFirstFrame(false);
+      // Earlier requests fed the native decoder; this one must not wait out their cooldown.
+      lastKeyframeReqMs = -Infinity;
       requestSyncKeyframe("native_video_fallback");
     };
 
@@ -1280,6 +1286,8 @@ export function StreamViewer({
             return;
           }
           awaitingKeyframe = false;
+          // The outstanding IDR landed: a fresh loss must be able to ask at once.
+          lastKeyframeReqMs = -Infinity;
         }
 
         try {

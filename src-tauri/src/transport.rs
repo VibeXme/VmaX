@@ -31,7 +31,7 @@ pub fn paced_wire_rate(video_bps: u32, parity_permille: u16) -> u32 {
     // Include parity and transport headers so a full encoder frame does not
     // consume more than one frame interval on a healthy link.
     // 1.5x headroom: at ~1x an above-average frame was still leaving when the
-    // next arrived, and the one-slot pacer silently replaced it.
+    // next arrived and queued behind it, adding a frame of latency.
     (u64::from(video_bps) * (1500 + u64::from(parity_permille)) / 1000).min(u64::from(u32::MAX))
         as u32
 }
@@ -241,12 +241,11 @@ impl PacerStats {
 
 struct PacedFrame {
     shards: Vec<PacerShard>,
-    deadline: Instant,
     spread: Duration,
     wire_bytes: u64,
 }
 
-type PacerQueue = Arc<(Mutex<Option<PacedFrame>>, Condvar)>;
+type PacerQueue = Arc<(Mutex<VecDeque<PacedFrame>>, Condvar)>;
 
 /// One encoded shard with the identity the client will echo in its feedback
 /// report.  Passing it through the pacer lets the pacing thread stamp the
@@ -271,8 +270,8 @@ pub struct SentShard {
     pub sent: Instant,
 }
 
-/// Owns the dedicated pacing thread.  `send_frame` is non-blocking and
-/// replaces any pending frame when the worker is still pacing a prior frame.
+/// Owns the dedicated pacing thread.  `send_frame` is non-blocking and queues
+/// behind any frame the worker is still pacing; the caller's byte cap bounds the queue.
 pub struct PacedSender {
     pending: PacerQueue,
     rate_bps: Arc<AtomicU64>,
@@ -298,14 +297,13 @@ impl PacedSender {
     /// The host capture loop reads the queue through it to decide whether a new
     /// frame can still fit, so it must be able to observe the pacer's live
     /// queue rather than a snapshot taken at the last frame boundary.
-    /// The queue limit is fixed at one pending frame for every caller.
     pub fn spawn_with_stats(
         conn: Connection,
         initial_rate_bps: u32,
         _max_queued_frames: usize,
         stats: Arc<PacerStats>,
     ) -> Self {
-        let pending = Arc::new((Mutex::new(None), Condvar::new()));
+        let pending = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
         let worker_pending = Arc::clone(&pending);
         let rate_bps = Arc::new(AtomicU64::new(u64::from(initial_rate_bps.max(1))));
         let sent_log = Arc::new(Mutex::new(VecDeque::with_capacity(4096)));
@@ -343,7 +341,9 @@ impl PacedSender {
 
     /// Queue all shards of one encoded access unit.  Returns `false` if the
     /// frame was rejected before entering the pacer; no partial send occurs.
-    pub fn send_frame(&self, shards: Vec<PacerShard>, deadline: Instant, spread: Duration) -> bool {
+    /// A queued frame is never dropped for age: every later delta references it,
+    /// so the caller must reject stale frames before queueing (it does).
+    pub fn send_frame(&self, shards: Vec<PacerShard>, _deadline: Instant, spread: Duration) -> bool {
         if shards.is_empty() {
             return true;
         }
@@ -363,10 +363,7 @@ impl PacedSender {
         }
         let wire_bytes = bytes as u64;
         self.stats.queue_bytes.fetch_add(wire_bytes, Ordering::Relaxed);
-        if let Some(previous) = pending.replace(PacedFrame { shards, deadline, spread, wire_bytes }) {
-            self.stats.queue_bytes.fetch_sub(previous.wire_bytes, Ordering::Relaxed);
-            self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
-        }
+        pending.push_back(PacedFrame { shards, spread, wire_bytes });
         self.pending.1.notify_one();
         true
     }
@@ -392,7 +389,7 @@ impl PacedSender {
     pub fn shutdown(&mut self) {
         self.stopped.store(true, Ordering::Relaxed);
         if let Ok(mut pending) = self.pending.0.lock() {
-            if let Some(frame) = pending.take() {
+            for frame in pending.drain(..) {
                 self.stats.queue_bytes.fetch_sub(frame.wire_bytes, Ordering::Relaxed);
             }
             self.pending.1.notify_one();
@@ -422,9 +419,9 @@ fn pacing_loop(
     loop {
         let pending = queue.0.lock().unwrap_or_else(|error| error.into_inner());
         let mut pending = queue.1.wait_while(pending, |frame| {
-            frame.is_none() && !stopped.load(Ordering::Relaxed)
+            frame.is_empty() && !stopped.load(Ordering::Relaxed)
         }).unwrap_or_else(|error| error.into_inner());
-        let Some(PacedFrame { shards, deadline, spread, wire_bytes }) = pending.take() else {
+        let Some(PacedFrame { shards, spread, wire_bytes }) = pending.pop_front() else {
             break;
         };
         drop(pending);
@@ -444,11 +441,7 @@ fn pacing_loop(
             }
             let bytes = shard.datagram.len() as u64;
             remaining_bytes -= bytes;
-            if failed || Instant::now() >= deadline {
-                if !failed {
-                    stats.send_errors.fetch_add(1, Ordering::Relaxed);
-                }
-                failed = true;
+            if failed {
                 stats.queue_bytes.fetch_sub(bytes, Ordering::Relaxed);
                 continue;
             }
@@ -464,11 +457,10 @@ fn pacing_loop(
                     delay.as_micros().min(u128::from(u64::MAX)) as u64,
                     Ordering::Relaxed,
                 );
-                spin_sleep_until(slot.min(deadline));
+                spin_sleep_until(slot);
             }
-            let result = if Instant::now() < deadline
-                && conn.datagram_send_buffer_space() >= bytes as usize
-            {
+            // No deadline cut once a frame has started: half a frame can never be decoded.
+            let result = if conn.datagram_send_buffer_space() >= bytes as usize {
                 conn.send_datagram(shard.datagram).ok()
             } else {
                 None

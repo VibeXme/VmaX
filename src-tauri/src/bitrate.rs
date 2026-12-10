@@ -824,7 +824,10 @@ pub fn codec_floor(codec: crate::protocol::VideoCodec) -> u32 {
 
 #[derive(Default)]
 pub struct StreamRate {
-    condition: Option<(bool, Instant)>,
+    /// Congestion verdicts of the last second.
+    recent: std::collections::VecDeque<(Instant, bool)>,
+    last_step: Option<Instant>,
+    last_congested: Option<Instant>,
 }
 
 impl StreamRate {
@@ -833,26 +836,36 @@ impl StreamRate {
         now: Instant,
         current: u32,
         ceiling: u32,
-        codec: crate::protocol::VideoCodec,
+        _codec: crate::protocol::VideoCodec,
         congested: bool,
     ) -> u32 {
-        let floor = codec_floor(codec).min(ceiling);
+        // codec_floor is an admission budget; as a rate floor it kept the encoder above what a weak uplink carries.
+        let floor = crate::congestion::DEFAULT_MIN_BITRATE_BPS.min(ceiling);
         let current = current.clamp(floor, ceiling);
-        let (previous, since) = self.condition.get_or_insert((congested, now));
-        if *previous != congested {
-            *previous = congested;
-            *since = now;
+        let last_step = *self.last_step.get_or_insert(now);
+        self.recent
+            .retain(|(at, _)| now.saturating_duration_since(*at) < Duration::from_secs(1));
+        self.recent.push_back((now, congested));
+        if congested {
+            self.last_congested = Some(now);
         }
-        let interval = if congested {
-            Duration::from_millis(500)
-        } else {
-            Duration::from_secs(2)
-        };
-        if now.saturating_duration_since(*since) < interval {
+        // Majority over the last second: a flickering signal still steps down, one jitter spike does not.
+        let bad = self.recent.iter().filter(|(_, c)| *c).count();
+        let step_down = congested
+            && bad >= 3
+            && bad * 2 > self.recent.len()
+            && now.saturating_duration_since(last_step) >= Duration::from_millis(500);
+        let step_up = !congested
+            && self
+                .last_congested
+                .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(2))
+            && now.saturating_duration_since(last_step) >= Duration::from_secs(2);
+        if !step_down && !step_up {
             return current;
         }
-        *since = now;
-        let percent = if congested { 85 } else { 110 };
+        self.last_step = Some(now);
+        // Far below the ceiling after a dip, climb faster so a brief loss does not leave a blurry picture for a minute.
+        let percent = if step_down { 85 } else if current < ceiling / 2 { 125 } else { 110 };
         (u64::from(current) * percent / 100).clamp(u64::from(floor), u64::from(ceiling)) as u32
     }
 }
@@ -880,4 +893,29 @@ fn soft_floor_and_sustained_feedback() {
     assert_eq!(apply(510, 17_000_000, 24_000_000, false), 17_000_000);
     assert_eq!(apply(2510, 17_000_000, 24_000_000, false), 18_700_000);
     assert_eq!(apply(2600, 18_700_000, 6_000_000, true), 6_000_000);
+}
+
+#[cfg(test)]
+#[test]
+fn flickering_congestion_steps_down_but_a_lone_spike_does_not() {
+    use crate::protocol::VideoCodec::H264;
+    let start = Instant::now();
+    let mut rate = StreamRate::default();
+    let mut current = 20_000_000;
+    // C, C, clean on 200 ms ticks: the old timer reset on every clean tick and never stepped.
+    for tick in 0..6u64 {
+        current = rate.update(start + Duration::from_millis(tick * 200), current, 24_000_000, H264, tick % 3 != 2);
+    }
+    assert_eq!(current, 17_000_000);
+    // Below the old 12 Mbps H.264 floor when the link needs it.
+    for tick in 6..40u64 {
+        current = rate.update(start + Duration::from_millis(tick * 200), current, 24_000_000, H264, true);
+    }
+    assert!(current < 5_000_000, "got {current}");
+
+    let mut rate = StreamRate::default();
+    for tick in 0..20u64 {
+        let spike = tick == 15;
+        assert_eq!(rate.update(start + Duration::from_millis(tick * 200), 20_000_000, 20_000_000, H264, spike), 20_000_000);
+    }
 }
