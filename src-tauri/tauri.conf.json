@@ -25,7 +25,7 @@
       "devCsp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost ws://localhost:1420; img-src 'self' data:; object-src 'none'; base-uri 'none'"
     }
   },
-  "plugins": {"deep-link": {"desktop": {"schemes": ["vmax"]}, "mobile": [{"scheme": ["vmax"], "host": "join"}]}},
+  "plugins": {"deep-link": {"desktop": {"schemes": ["vmax"]}, "mobile": [{"scheme": ["vmax"], "host": "join"}, {"scheme": ["vmax"], "host": "auth"}]}},
   "bundle": {
     "active": true,
     "targets": "all",

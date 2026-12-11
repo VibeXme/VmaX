@@ -10,10 +10,12 @@ permissions:
 
 # Account sync built into release apps so anyone can sign in with email.
 # A Firebase web API key is public by design (Firestore rules guard the data).
-# Google sign-in also needs the VMAX_GOOGLE_* repository secrets.
+# Google sign-in on desktop builds can also use the VMAX_GOOGLE_* desktop-client secrets.
 env:
   VMAX_FIREBASE_API_KEY: ${{ secrets.VMAX_FIREBASE_API_KEY || 'AIzaSyCCN3XREWbn98SRz3IifxLq6qPxwyU7U_E' }}
   VMAX_FIREBASE_PROJECT_ID: ${{ secrets.VMAX_FIREBASE_PROJECT_ID || 'vmax-sync' }}
+  # Firebase's web OAuth client (public, no secret): Google sign-in on Android and in every build.
+  VMAX_GOOGLE_WEB_CLIENT_ID: ${{ secrets.VMAX_GOOGLE_WEB_CLIENT_ID || '636506838733-d9cd4vbgm9tjrh8qh2jdmo658i3lm0mu.apps.googleusercontent.com' }}
   VMAX_GOOGLE_CLIENT_ID: ${{ secrets.VMAX_GOOGLE_CLIENT_ID }}
   VMAX_GOOGLE_CLIENT_SECRET: ${{ secrets.VMAX_GOOGLE_CLIENT_SECRET }}
 

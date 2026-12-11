@@ -16,11 +16,11 @@ export function FirstRun({ canHost, google, onDone }: FirstRunProps) {
   const [error, setError] = useState<string | null>(null);
   const [alwaysAvailable, setAlwaysAvailable] = useState(canHost);
 
-  async function signIn(create = false) {
+  async function signIn(create = false, withGoogle = false) {
     setBusy(true);
     setError(null);
     try {
-      if (google) await invoke("sync_google_sign_in");
+      if (withGoogle) await invoke("sync_google_sign_in");
       else await invoke("sync_email_sign_in", { email: email.trim(), password, create });
       onDone(true, canHost && alwaysAvailable);
     } catch (err) {
@@ -45,11 +45,12 @@ export function FirstRun({ canHost, google, onDone }: FirstRunProps) {
           </label>
         )}
         <div className="mt-6 grid gap-2">
-          {google ? (
-            <button type="button" className="vmax-primary" disabled={busy} onClick={() => void signIn()}>
-              {busy ? "Waiting for Google in your browser…" : "Sign in with Google"}
+          {google && (
+            <button type="button" className="vmax-primary" disabled={busy} onClick={() => void signIn(false, true)}>
+              {busy ? "Finish signing in with Google in your browser…" : "Sign in with Google"}
             </button>
-          ) : (
+          )}
+          {google && <p className="text-center text-xs text-zinc-500">or use email</p>}
             <>
               <input className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white" type="email" aria-label="Email" placeholder="Email"
                 autoComplete="email" autoCapitalize="none" spellCheck={false} value={email} disabled={busy} onChange={(event) => setEmail(event.target.value)} />
@@ -60,7 +61,6 @@ export function FirstRun({ canHost, google, onDone }: FirstRunProps) {
                 <button type="button" className="vmax-secondary" disabled={busy || !email.trim() || password.length < 6} onClick={() => void signIn(true)}>Create account</button>
               </div>
             </>
-          )}
           <button type="button" className="vmax-secondary" disabled={busy} onClick={() => onDone(false, false)}>
             Skip for now
           </button>

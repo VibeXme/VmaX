@@ -399,12 +399,16 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let links = handle.clone();
     app.deep_link().on_open_url(move |event| {
         for url in event.urls() {
-            presence::queue_link(&links, url.as_str());
+            if !cloud_sync::take_auth_link(url.as_str()) {
+                presence::queue_link(&links, url.as_str());
+            }
         }
     });
     if let Ok(Some(urls)) = app.deep_link().get_current() {
         for url in urls {
-            presence::queue_link(&handle, url.as_str());
+            if !cloud_sync::take_auth_link(url.as_str()) {
+                presence::queue_link(&handle, url.as_str());
+            }
         }
     }
     presence::start(handle);

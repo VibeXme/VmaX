@@ -122,6 +122,10 @@ pub struct FirebaseConfig {
     /// Desktop OAuth clients have a "secret" Google documents as not confidential.
     #[serde(default)]
     pub google_client_secret: Option<String>,
+    /// Firebase's own Web OAuth client: Google sign-in through the browser and
+    /// GOOGLE_RETURN_PAGE, without a secret. Used on Android and when no desktop client is set.
+    #[serde(default)]
+    pub google_web_client_id: Option<String>,
 }
 
 impl FirebaseConfig {
@@ -138,6 +142,7 @@ impl FirebaseConfig {
                     project_id: option_env!("VMAX_FIREBASE_PROJECT_ID")?.to_owned(),
                     google_client_id: option_env!("VMAX_GOOGLE_CLIENT_ID").filter(|s| !s.is_empty()).map(str::to_owned),
                     google_client_secret: option_env!("VMAX_GOOGLE_CLIENT_SECRET").filter(|s| !s.is_empty()).map(str::to_owned),
+                    google_web_client_id: option_env!("VMAX_GOOGLE_WEB_CLIENT_ID").filter(|s| !s.is_empty()).map(str::to_owned),
                 })
             })
             .filter(|config| {
@@ -260,12 +265,99 @@ async fn id_token(config: &FirebaseConfig) -> Result<(String, String), String> {
     Ok((reply.id_token, reply.user_id))
 }
 
-/// Google sign-in through the system browser and a one-shot loopback listener (RFC 8252).
+/// Public page (gh-pages branch) Google returns to; it forwards the result to `vmax://auth`.
+pub const GOOGLE_RETURN_PAGE: &str = "https://vibexme.github.io/VmaX/auth/";
+
+fn non_empty(value: &Option<String>) -> Option<&str> {
+    value.as_deref().filter(|v| !v.trim().is_empty())
+}
+
+/// The desktop loopback flow needs the desktop client and its secret, and an app
+/// that keeps running while the browser is open (Android pauses it).
+fn loopback_client(config: &FirebaseConfig) -> Option<(&str, &str)> {
+    if cfg!(mobile) {
+        return None;
+    }
+    Some((non_empty(&config.google_client_id)?, non_empty(&config.google_client_secret)?))
+}
+
+pub fn google_available(config: &FirebaseConfig) -> bool {
+    loopback_client(config).is_some() || non_empty(&config.google_web_client_id).is_some()
+}
+
+/// The browser sign-in waiting for its `vmax://auth` link: (state, receiver).
+static AUTH_LINK: std::sync::Mutex<Option<(String, tokio::sync::oneshot::Sender<url::Url>)>> = std::sync::Mutex::new(None);
+
+/// Hands a `vmax://auth` link to the waiting Google sign-in. Returns false for
+/// every other link (invites go on to the join flow).
+pub fn take_auth_link(link: &str) -> bool {
+    let Ok(url) = url::Url::parse(link) else { return false };
+    if url.scheme() != "vmax" || url.host_str() != Some("auth") {
+        return false;
+    }
+    let state = url.query_pairs().find(|(k, _)| k == "state").map(|(_, v)| v.into_owned());
+    let mut pending = AUTH_LINK.lock().unwrap_or_else(|e| e.into_inner());
+    if state.is_some() && pending.as_ref().map(|(s, _)| s) == state.as_ref() {
+        if let Some((_, reply)) = pending.take() {
+            let _ = reply.send(url);
+        }
+    }
+    true
+}
+
+fn random_token(bytes: usize) -> Result<String, String> {
+    let mut buf = vec![0u8; bytes];
+    SystemRandom::new().fill(&mut buf).map_err(|_| "No secure random source")?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf))
+}
+
+/// Google sign-in in the browser with Firebase's web client (implicit ID token):
+/// Google -> GOOGLE_RETURN_PAGE -> `vmax://auth?state&id_token`.
+async fn google_id_token_web(client_id: &str, open: impl FnOnce(&str) -> Result<(), String>) -> Result<String, String> {
+    let state = random_token(16)?;
+    let (reply, link) = tokio::sync::oneshot::channel();
+    *AUTH_LINK.lock().unwrap_or_else(|e| e.into_inner()) = Some((state.clone(), reply));
+    let mut auth = url::Url::parse("https://accounts.google.com/o/oauth2/v2/auth").expect("static URL");
+    auth.query_pairs_mut()
+        .append_pair("client_id", client_id)
+        .append_pair("redirect_uri", GOOGLE_RETURN_PAGE)
+        .append_pair("response_type", "id_token")
+        .append_pair("scope", "openid email")
+        .append_pair("nonce", &random_token(16)?)
+        .append_pair("prompt", "select_account")
+        .append_pair("state", &state);
+    open(auth.as_str())?;
+    let link = tokio::time::timeout(std::time::Duration::from_secs(300), link)
+        .await
+        .map_err(|_| "Google sign-in timed out.".to_string())?
+        .map_err(|_| "Google sign-in was restarted.".to_string())?;
+    let param = |name: &str| link.query_pairs().find(|(k, _)| k == name).map(|(_, v)| v.into_owned());
+    param("id_token").filter(|t| !t.is_empty()).ok_or_else(|| "Google sign-in was cancelled.".to_string())
+}
+
+/// Google sign-in through the system browser: the desktop loopback flow (RFC 8252)
+/// when this build has the desktop client, else the web flow above.
 pub async fn google_auth(config: &FirebaseConfig, open: impl FnOnce(&str) -> Result<(), String>) -> Result<SyncStatus, String> {
+    let google_id_token = match loopback_client(config) {
+        Some((client_id, secret)) => google_id_token_loopback(client_id, secret, open).await?,
+        None => {
+            let client_id = non_empty(&config.google_web_client_id).ok_or("Google sign-in isn't set up in this build.")?;
+            google_id_token_web(client_id, open).await?
+        }
+    };
+    let url = format!("https://identitytoolkit.googleapis.com/v1/accounts:signInWithIdp?key={}", config.api_key);
+    let reply = post_json(&url, json!({
+        "postBody": format!("id_token={google_id_token}&providerId=google.com"),
+        "requestUri": "http://localhost",
+        "returnSecureToken": true,
+    }))
+    .await?;
+    remember(serde_json::from_value(reply).map_err(|e| e.to_string())?)
+}
+
+async fn google_id_token_loopback(client_id: &str, secret: &str, open: impl FnOnce(&str) -> Result<(), String>) -> Result<String, String> {
     use sha2::Digest;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let client_id = config.google_client_id.as_deref().filter(|id| !id.is_empty())
-        .ok_or("Add googleClientId to firebase.config.json to use Google sign-in.")?;
     let rng = SystemRandom::new();
     let mut verifier = [0u8; 32];
     let mut state = [0u8; 16];
@@ -311,16 +403,14 @@ pub async fn google_auth(config: &FirebaseConfig, open: impl FnOnce(&str) -> Res
     .await
     .map_err(|_| "Google sign-in timed out.".to_string())??;
 
-    let mut form = vec![
+    let form = [
         ("client_id", client_id.to_owned()),
+        ("client_secret", secret.to_owned()),
         ("code", code),
         ("code_verifier", verifier),
         ("grant_type", "authorization_code".into()),
         ("redirect_uri", redirect),
     ];
-    if let Some(secret) = config.google_client_secret.as_deref().filter(|s| !s.is_empty()) {
-        form.push(("client_secret", secret.to_owned()));
-    }
     let body = form_body(form.iter().map(|(k, v)| (*k, v.as_str())));
     let tokens: Value = self::form(http().post("https://oauth2.googleapis.com/token"), body)
         .send()
@@ -329,15 +419,7 @@ pub async fn google_auth(config: &FirebaseConfig, open: impl FnOnce(&str) -> Res
         .json()
         .await
         .map_err(|e| e.to_string())?;
-    let google_id_token = tokens.get("id_token").and_then(Value::as_str).ok_or("Google did not return a sign-in token.")?;
-    let url = format!("https://identitytoolkit.googleapis.com/v1/accounts:signInWithIdp?key={}", config.api_key);
-    let reply = post_json(&url, json!({
-        "postBody": format!("id_token={google_id_token}&providerId=google.com"),
-        "requestUri": "http://localhost",
-        "returnSecureToken": true,
-    }))
-    .await?;
-    remember(serde_json::from_value(reply).map_err(|e| e.to_string())?)
+    tokens.get("id_token").and_then(Value::as_str).map(str::to_owned).ok_or_else(|| "Google did not return a sign-in token.".to_string())
 }
 
 pub fn sign_out() -> Result<(), String> {
@@ -358,7 +440,7 @@ pub fn status(config: Option<&FirebaseConfig>) -> SyncStatus {
         configured: config.is_some(),
         signed_in: store::has(store::SYNC_REFRESH_TOKEN),
         email: store::get(store::SYNC_EMAIL),
-        google: config.is_some_and(|c| c.google_client_id.as_deref().is_some_and(|id| !id.is_empty())),
+        google: config.is_some_and(google_available),
     }
 }
 
@@ -680,6 +762,19 @@ mod tests {
         assert!(!device_id_ok("short") && !device_id_ok("has.dot.inside") && device_id_ok("abc12345XYZ"));
         let url = masked("https://x.test/users/u", &["relay_secrets", "devices.d_abc12345XYZ"]);
         assert_eq!(url, "https://x.test/users/u?updateMask.fieldPaths=relay_secrets&updateMask.fieldPaths=devices.d_abc12345XYZ");
+    }
+
+    #[test]
+    fn auth_links_reach_only_the_waiting_sign_in() {
+        assert!(!take_auth_link("vmax://join?code=abc"));
+        assert!(take_auth_link("vmax://auth?state=nobody&id_token=x"), "auth links never go to the join flow");
+        let (reply, mut link) = tokio::sync::oneshot::channel();
+        *AUTH_LINK.lock().unwrap() = Some(("s1".into(), reply));
+        take_auth_link("vmax://auth?state=wrong&id_token=x");
+        assert!(link.try_recv().is_err(), "a link with another state is ignored");
+        take_auth_link("vmax://auth?state=s1&id_token=tok");
+        let got = link.try_recv().expect("delivered");
+        assert_eq!(got.query_pairs().find(|(k, _)| k == "id_token").unwrap().1, "tok");
     }
 
     #[test]

@@ -1,8 +1,9 @@
 ## VmaX 6.2.1
 
+- **Google sign-in on Android and in every download.** Tap Sign in with Google, pick your account in the browser, and VmaX opens again signed in. Email sign-in still works too.
 - **Android no longer closes when you sign in.** Every secure web request (account sign-in, settings sync, Cloudflare relay) crashed the Android app; they now use the certificate list built into VmaX.
 
-## VmaX 6.2.0
+## VmaX 6.2.0 (not published separately; included in 6.2.1)
 
 - **Sign in on first launch (optional):** create an account with email (or Google, where available) or skip. VmaX works fully without an account.
 - **My devices:** PCs signed in with the same account show up on the Connect page. Press Connect: no link, QR code or approval needed. Friends on other accounts still join with your invite link or QR code.
