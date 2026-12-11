@@ -238,7 +238,7 @@ export function App() {
   const [uiError, setUiError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState<SavedConnections>(EMPTY_SAVED);
-  const [account, setAccount] = useState<{ configured: boolean; signed_in: boolean } | null>(null);
+  const [account, setAccount] = useState<{ configured: boolean; signed_in: boolean; google: boolean } | null>(null);
   const [showFirstRun, setShowFirstRun] = useState(false);
   const [alwaysAvailable, setAlwaysAvailable] = useState(() => storedFlag("vmax.alwaysAvailable"));
   // Pressing Stop pauses always-available hosting until VmaX restarts or it is switched on again.
@@ -803,7 +803,7 @@ export function App() {
   async function refreshAccount() {
     if (!hasTauriRuntime()) return;
     try {
-      const status = await invoke<{ configured: boolean; signed_in: boolean }>("sync_status");
+      const status = await invoke<{ configured: boolean; signed_in: boolean; google: boolean }>("sync_status");
       setAccount(status);
       return status;
     } catch {
@@ -984,7 +984,7 @@ export function App() {
   return (
     <>
       {showFirstRun && (
-        <FirstRun canHost={canHost} onDone={(nowSignedIn, keepAvailable) => {
+        <FirstRun canHost={canHost} google={!!account?.google} onDone={(nowSignedIn, keepAvailable) => {
           storeFlag("vmax.firstRunDone", true);
           setShowFirstRun(false);
           if (keepAvailable) setAlwaysOn(true);

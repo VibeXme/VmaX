@@ -8,10 +8,12 @@ on:
 permissions:
   contents: write
 
-# Optional account sync built into release apps. Unset secrets leave sync off.
+# Account sync built into release apps so anyone can sign in with email.
+# A Firebase web API key is public by design (Firestore rules guard the data).
+# Google sign-in also needs the VMAX_GOOGLE_* repository secrets.
 env:
-  VMAX_FIREBASE_API_KEY: ${{ secrets.VMAX_FIREBASE_API_KEY }}
-  VMAX_FIREBASE_PROJECT_ID: ${{ secrets.VMAX_FIREBASE_PROJECT_ID }}
+  VMAX_FIREBASE_API_KEY: ${{ secrets.VMAX_FIREBASE_API_KEY || 'AIzaSyCCN3XREWbn98SRz3IifxLq6qPxwyU7U_E' }}
+  VMAX_FIREBASE_PROJECT_ID: ${{ secrets.VMAX_FIREBASE_PROJECT_ID || 'vmax-sync' }}
   VMAX_GOOGLE_CLIENT_ID: ${{ secrets.VMAX_GOOGLE_CLIENT_ID }}
   VMAX_GOOGLE_CLIENT_SECRET: ${{ secrets.VMAX_GOOGLE_CLIENT_SECRET }}
 

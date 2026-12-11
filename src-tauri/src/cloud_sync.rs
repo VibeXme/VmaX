@@ -224,7 +224,8 @@ fn remember(reply: AuthReply) -> Result<SyncStatus, String> {
         (store::SYNC_EMAIL, reply.email.as_deref().unwrap_or("")),
     ])?;
     let _ = reply.id_token;
-    Ok(SyncStatus { configured: true, signed_in: true, email: reply.email })
+    // `google` only matters before sign-in; the UI re-reads sync_status afterwards.
+    Ok(SyncStatus { configured: true, signed_in: true, email: reply.email, google: false })
 }
 
 pub async fn email_auth(config: &FirebaseConfig, email: &str, password: &str, create: bool) -> Result<SyncStatus, String> {
@@ -341,6 +342,8 @@ pub struct SyncStatus {
     pub configured: bool,
     pub signed_in: bool,
     pub email: Option<String>,
+    /// Google sign-in needs its own OAuth client; email sign-in works without it.
+    pub google: bool,
 }
 
 pub fn status(config: Option<&FirebaseConfig>) -> SyncStatus {
@@ -348,6 +351,7 @@ pub fn status(config: Option<&FirebaseConfig>) -> SyncStatus {
         configured: config.is_some(),
         signed_in: store::has(store::SYNC_REFRESH_TOKEN),
         email: store::get(store::SYNC_EMAIL),
+        google: config.is_some_and(|c| c.google_client_id.as_deref().is_some_and(|id| !id.is_empty())),
     }
 }
 

@@ -49,6 +49,7 @@ interface SyncStatus {
   configured: boolean;
   signed_in: boolean;
   email: string | null;
+  google: boolean;
 }
 
 interface SettingsModalProps {
@@ -1152,11 +1153,11 @@ export function SettingsModal({
                             className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white hover:bg-zinc-800 disabled:opacity-50">
                             Create account
                           </button>
-                          <button type="button" disabled={syncBusy}
+                          {syncStatus.google && <button type="button" disabled={syncBusy}
                             onClick={() => void signIn(() => invoke<SyncStatus>("sync_google_sign_in"), "Signed in with Google.")}
                             className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-300 hover:bg-zinc-800 disabled:opacity-50">
                             Sign in with Google
-                          </button>
+                          </button>}
                         </div>
                       </div>
                     )}
