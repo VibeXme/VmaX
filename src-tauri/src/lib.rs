@@ -45,6 +45,12 @@ pub mod recovery_jitter;
 mod relay_probe;
 mod relay_upgrade;
 mod turn_relay;
+mod relay_usage;
+pub mod path_policy;
+mod secret_store;
+mod cloud_sync;
+mod vmax_relay_client;
+pub mod vmax_relay_wire;
 pub mod signaling;
 pub mod stun;
 pub mod telemetry;
@@ -380,6 +386,10 @@ fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
 fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     use tauri_plugin_deep_link::DeepLinkExt;
     let handle = app.handle().clone();
+    if let Ok(dir) = app.path().app_local_data_dir() {
+        secret_store::init(dir.join("relay-secrets.bin"));
+        relay_usage::init(dir.join("relay-usage.json"));
+    }
     if let Err(error) = presence::device(&handle) {
         tracing::warn!(%error, "device identity initialization failed");
     }
@@ -550,6 +560,14 @@ pub fn run() {
             let _ = (window, event);
         })
         .invoke_handler(tauri::generate_handler![
+            commands::relay_secrets_status,
+            commands::save_relay_secrets,
+            commands::sync_status,
+            commands::sync_email_sign_in,
+            commands::sync_google_sign_in,
+            commands::sync_sign_out,
+            commands::sync_upload,
+            commands::sync_restore,
             presence::identity_summary,
             presence::take_deep_link,
             presence::cloud_project_url,

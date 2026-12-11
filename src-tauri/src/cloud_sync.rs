@@ -1,0 +1,470 @@
+//! Optional account sync of relay settings through the user's own free Firebase project.
+//!
+//! - Auth: Firebase Auth REST (email/password, or Google through a loopback
+//!   OAuth sign-in). No Cloud Functions, no service-account keys.
+//! - Storage: one Firestore document `/users/{uid}`, written with the user's
+//!   own ID token, so `firestore.rules` alone guards it.
+//! - Zero knowledge: relay secrets are encrypted on this device with
+//!   AES-256-GCM under a key derived from the user's Sync PIN (PBKDF2-HMAC-SHA256,
+//!   600,000 rounds). Firebase only ever stores ciphertext.
+//! - Firestore is read only on an explicit restore; sessions never touch it.
+//!   Decrypted secrets live in the local secret store.
+
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use ring::{
+    aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
+    pbkdf2,
+    rand::{SecureRandom, SystemRandom},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::num::NonZeroU32;
+
+use crate::secret_store as store;
+
+pub const PBKDF2_ROUNDS: u32 = 600_000;
+const MIN_PIN_LEN: usize = 6;
+
+// ---------------------------------------------------------------- crypto ---
+
+/// Ciphertext as stored in Firestore. Every field is safe to publish.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedBlob {
+    pub v: u8,
+    pub kdf: String,
+    pub rounds: u32,
+    pub salt: String,
+    pub nonce: String,
+    pub data: String,
+}
+
+fn derive_key(pin: &str, salt: &[u8], rounds: u32) -> Result<LessSafeKey, String> {
+    let rounds = NonZeroU32::new(rounds).ok_or("Bad key derivation settings")?;
+    let mut key = [0u8; 32];
+    pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, rounds, salt, pin.as_bytes(), &mut key);
+    UnboundKey::new(&AES_256_GCM, &key)
+        .map(LessSafeKey::new)
+        .map_err(|_| "Could not build the encryption key".into())
+}
+
+/// Encrypts `plaintext` for `uid`. The uid is authenticated data, so a blob
+/// copied into another account does not decrypt.
+pub fn seal(pin: &str, uid: &str, plaintext: &[u8], rounds: u32) -> Result<SealedBlob, String> {
+    if pin.chars().count() < MIN_PIN_LEN {
+        return Err(format!("Use a Sync PIN of at least {MIN_PIN_LEN} characters."));
+    }
+    let rng = SystemRandom::new();
+    let mut salt = [0u8; 16];
+    let mut nonce = [0u8; 12];
+    rng.fill(&mut salt).map_err(|_| "No secure random source")?;
+    rng.fill(&mut nonce).map_err(|_| "No secure random source")?;
+    let key = derive_key(pin, &salt, rounds)?;
+    let mut data = plaintext.to_vec();
+    key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(uid.as_bytes()), &mut data)
+        .map_err(|_| "Encryption failed")?;
+    Ok(SealedBlob {
+        v: 1,
+        kdf: "pbkdf2-sha256".into(),
+        rounds,
+        salt: B64.encode(salt),
+        nonce: B64.encode(nonce),
+        data: B64.encode(data),
+    })
+}
+
+pub fn open(pin: &str, uid: &str, blob: &SealedBlob) -> Result<Vec<u8>, String> {
+    if blob.v != 1 || blob.kdf != "pbkdf2-sha256" || !(1_000..=10_000_000).contains(&blob.rounds) {
+        return Err("This backup was made by a newer VmaX.".into());
+    }
+    let decode = |s: &str| B64.decode(s).map_err(|_| "The backup is damaged.".to_string());
+    let salt = decode(&blob.salt)?;
+    let nonce: [u8; 12] = decode(&blob.nonce)?.try_into().map_err(|_| "The backup is damaged.")?;
+    let mut data = decode(&blob.data)?;
+    let key = derive_key(pin, &salt, blob.rounds)?;
+    let plain = key
+        .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(uid.as_bytes()), &mut data)
+        .map_err(|_| "Wrong Sync PIN.".to_string())?;
+    Ok(plain.to_vec())
+}
+
+/// What gets synced: the host's relay keys and settings.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncedSettings {
+    pub cloudflare_key_id: Option<String>,
+    pub cloudflare_api_token: Option<String>,
+    pub custom_relay_url: Option<String>,
+    pub custom_relay_secret: Option<String>,
+}
+
+// ---------------------------------------------------------------- config ---
+
+/// The user's own free Firebase project (Spark plan). Nothing is built in.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirebaseConfig {
+    pub api_key: String,
+    pub project_id: String,
+    #[serde(default)]
+    pub google_client_id: Option<String>,
+    /// Desktop OAuth clients have a "secret" Google documents as not confidential.
+    #[serde(default)]
+    pub google_client_secret: Option<String>,
+}
+
+impl FirebaseConfig {
+    /// `firebase.config.json` in the app data folder, else build-time env.
+    pub fn load(app_data_dir: Option<&std::path::Path>) -> Option<Self> {
+        let from_file = app_data_dir
+            .map(|dir| dir.join("firebase.config.json"))
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok());
+        from_file
+            .or_else(|| {
+                Some(Self {
+                    api_key: option_env!("VMAX_FIREBASE_API_KEY")?.to_owned(),
+                    project_id: option_env!("VMAX_FIREBASE_PROJECT_ID")?.to_owned(),
+                    google_client_id: option_env!("VMAX_GOOGLE_CLIENT_ID").map(str::to_owned),
+                    google_client_secret: option_env!("VMAX_GOOGLE_CLIENT_SECRET").map(str::to_owned),
+                })
+            })
+            .filter(|config| {
+                !config.api_key.trim().is_empty()
+                    && !config.project_id.trim().is_empty()
+                    && config.project_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            })
+    }
+
+    fn doc_url(&self, uid: &str) -> String {
+        format!(
+            "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents/users/{}",
+            self.project_id, uid
+        )
+    }
+}
+
+// ----------------------------------------------------------- firestore doc ---
+
+pub fn to_document(blob: &SealedBlob, usage: &crate::relay_usage::MonthUsage) -> Value {
+    json!({ "fields": {
+        "relay_secrets": { "stringValue": serde_json::to_string(blob).unwrap_or_default() },
+        "usage_month": { "stringValue": usage.month },
+        "usage_bytes": { "integerValue": usage.bytes.to_string() },
+    }})
+}
+
+pub fn from_document(doc: &Value) -> Option<SealedBlob> {
+    let raw = doc.pointer("/fields/relay_secrets/stringValue")?.as_str()?;
+    serde_json::from_str(raw).ok()
+}
+
+// -------------------------------------------------------------------- auth ---
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthReply {
+    local_id: String,
+    id_token: String,
+    refresh_token: String,
+    #[serde(default)]
+    email: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RefreshReply {
+    id_token: String,
+    refresh_token: String,
+    user_id: String,
+}
+
+fn http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .unwrap_or_default()
+}
+
+/// URL-encoded form body (this build of reqwest has no `form` feature).
+fn form_body<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish()
+}
+
+fn form(builder: reqwest::RequestBuilder, body: String) -> reqwest::RequestBuilder {
+    builder.header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(body)
+}
+
+fn firebase_error(body: &Value) -> String {
+    let code = body.pointer("/error/message").and_then(Value::as_str).unwrap_or("UNKNOWN");
+    match code.split(':').next().unwrap_or(code).trim() {
+        "EMAIL_EXISTS" => "That email already has an account. Sign in instead.".into(),
+        "EMAIL_NOT_FOUND" | "INVALID_PASSWORD" | "INVALID_LOGIN_CREDENTIALS" => "Wrong email or password.".into(),
+        "WEAK_PASSWORD" => "Use a password of at least 6 characters.".into(),
+        "TOO_MANY_ATTEMPTS_TRY_LATER" => "Too many attempts. Try again later.".into(),
+        "PERMISSION_DENIED" => "Firestore refused access. Deploy firebase/firestore.rules.".into(),
+        other => format!("Firebase error: {other}"),
+    }
+}
+
+async fn post_json(url: &str, body: Value) -> Result<Value, String> {
+    let response = http().post(url).json(&body).send().await.map_err(|e| format!("No connection to Firebase: {e}"))?;
+    let ok = response.status().is_success();
+    let body: Value = response.json().await.map_err(|e| e.to_string())?;
+    if ok { Ok(body) } else { Err(firebase_error(&body)) }
+}
+
+fn remember(reply: AuthReply) -> Result<SyncStatus, String> {
+    store::set_many(&[
+        (store::SYNC_REFRESH_TOKEN, &reply.refresh_token),
+        (store::SYNC_UID, &reply.local_id),
+        (store::SYNC_EMAIL, reply.email.as_deref().unwrap_or("")),
+    ])?;
+    let _ = reply.id_token;
+    Ok(SyncStatus { configured: true, signed_in: true, email: reply.email })
+}
+
+pub async fn email_auth(config: &FirebaseConfig, email: &str, password: &str, create: bool) -> Result<SyncStatus, String> {
+    let method = if create { "signUp" } else { "signInWithPassword" };
+    let url = format!("https://identitytoolkit.googleapis.com/v1/accounts:{method}?key={}", config.api_key);
+    let reply = post_json(&url, json!({ "email": email.trim(), "password": password, "returnSecureToken": true })).await?;
+    remember(serde_json::from_value(reply).map_err(|e| e.to_string())?)
+}
+
+/// Fresh ID token from the saved refresh token; also returns the uid.
+async fn id_token(config: &FirebaseConfig) -> Result<(String, String), String> {
+    let refresh = store::get(store::SYNC_REFRESH_TOKEN).ok_or("Sign in to sync first.")?;
+    let url = format!("https://securetoken.googleapis.com/v1/token?key={}", config.api_key);
+    let response = form(http().post(&url), form_body([("grant_type", "refresh_token"), ("refresh_token", refresh.as_str())]))
+        .send()
+        .await
+        .map_err(|e| format!("No connection to Firebase: {e}"))?;
+    let ok = response.status().is_success();
+    let body: Value = response.json().await.map_err(|e| e.to_string())?;
+    if !ok {
+        return Err(firebase_error(&body));
+    }
+    let reply: RefreshReply = serde_json::from_value(body).map_err(|e| e.to_string())?;
+    store::set_many(&[(store::SYNC_REFRESH_TOKEN, &reply.refresh_token)])?;
+    Ok((reply.id_token, reply.user_id))
+}
+
+/// Google sign-in through the system browser and a one-shot loopback listener (RFC 8252).
+pub async fn google_auth(config: &FirebaseConfig, open: impl FnOnce(&str) -> Result<(), String>) -> Result<SyncStatus, String> {
+    use sha2::Digest;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let client_id = config.google_client_id.as_deref().filter(|id| !id.is_empty())
+        .ok_or("Add googleClientId to firebase.config.json to use Google sign-in.")?;
+    let rng = SystemRandom::new();
+    let mut verifier = [0u8; 32];
+    let mut state = [0u8; 16];
+    rng.fill(&mut verifier).map_err(|_| "No secure random source")?;
+    rng.fill(&mut state).map_err(|_| "No secure random source")?;
+    let url_safe = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let verifier = url_safe.encode(verifier);
+    let state = url_safe.encode(state);
+    let challenge = url_safe.encode(sha2::Sha256::digest(verifier.as_bytes()));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
+    let redirect = format!("http://127.0.0.1:{}", listener.local_addr().map_err(|e| e.to_string())?.port());
+    let mut auth = url::Url::parse("https://accounts.google.com/o/oauth2/v2/auth").expect("static URL");
+    auth.query_pairs_mut()
+        .append_pair("client_id", client_id)
+        .append_pair("redirect_uri", &redirect)
+        .append_pair("response_type", "code")
+        .append_pair("scope", "openid email")
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("state", &state);
+    open(auth.as_str())?;
+
+    let code = tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        loop {
+            let (mut socket, _) = listener.accept().await.map_err(|e| e.to_string())?;
+            let mut buf = vec![0u8; 4096];
+            let len = socket.read(&mut buf).await.map_err(|e| e.to_string())?;
+            let request = String::from_utf8_lossy(&buf[..len]);
+            let path = request.split_whitespace().nth(1).unwrap_or("/");
+            let query = url::Url::parse(&format!("http://localhost{path}")).ok();
+            let param = |name: &str| query.as_ref()?.query_pairs().find(|(k, _)| k == name).map(|(_, v)| v.into_owned());
+            let body = "<html><body>VmaX sign-in finished. You can close this tab.</body></html>";
+            let _ = socket
+                .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes())
+                .await;
+            if param("state").as_deref() != Some(state.as_str()) {
+                continue; // Not our redirect (e.g. a favicon request).
+            }
+            return param("code").ok_or_else(|| "Google sign-in was cancelled.".to_string());
+        }
+    })
+    .await
+    .map_err(|_| "Google sign-in timed out.".to_string())??;
+
+    let mut form = vec![
+        ("client_id", client_id.to_owned()),
+        ("code", code),
+        ("code_verifier", verifier),
+        ("grant_type", "authorization_code".into()),
+        ("redirect_uri", redirect),
+    ];
+    if let Some(secret) = config.google_client_secret.as_deref().filter(|s| !s.is_empty()) {
+        form.push(("client_secret", secret.to_owned()));
+    }
+    let body = form_body(form.iter().map(|(k, v)| (*k, v.as_str())));
+    let tokens: Value = self::form(http().post("https://oauth2.googleapis.com/token"), body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    let google_id_token = tokens.get("id_token").and_then(Value::as_str).ok_or("Google did not return a sign-in token.")?;
+    let url = format!("https://identitytoolkit.googleapis.com/v1/accounts:signInWithIdp?key={}", config.api_key);
+    let reply = post_json(&url, json!({
+        "postBody": format!("id_token={google_id_token}&providerId=google.com"),
+        "requestUri": "http://localhost",
+        "returnSecureToken": true,
+    }))
+    .await?;
+    remember(serde_json::from_value(reply).map_err(|e| e.to_string())?)
+}
+
+pub fn sign_out() -> Result<(), String> {
+    store::set_many(&[(store::SYNC_REFRESH_TOKEN, ""), (store::SYNC_UID, ""), (store::SYNC_EMAIL, "")])
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncStatus {
+    pub configured: bool,
+    pub signed_in: bool,
+    pub email: Option<String>,
+}
+
+pub fn status(config: Option<&FirebaseConfig>) -> SyncStatus {
+    SyncStatus {
+        configured: config.is_some(),
+        signed_in: store::has(store::SYNC_REFRESH_TOKEN),
+        email: store::get(store::SYNC_EMAIL),
+    }
+}
+
+// ----------------------------------------------------------- sync actions ---
+
+/// Encrypts the local relay keys with `pin` and writes them to `/users/{uid}`.
+pub async fn upload(config: &FirebaseConfig, pin: &str, custom_relay_url: Option<String>) -> Result<(), String> {
+    let settings = SyncedSettings {
+        cloudflare_key_id: store::get(store::CLOUDFLARE_KEY_ID),
+        cloudflare_api_token: store::get(store::CLOUDFLARE_API_TOKEN),
+        custom_relay_url: custom_relay_url.filter(|url| !url.trim().is_empty()),
+        custom_relay_secret: store::get(store::CUSTOM_RELAY_SECRET),
+    };
+    let (token, uid) = id_token(config).await?;
+    let plain = serde_json::to_vec(&settings).map_err(|e| e.to_string())?;
+    let pin = pin.to_owned();
+    let uid_for_seal = uid.clone();
+    // PBKDF2 is deliberately slow; keep it off the async workers.
+    let blob = tokio::task::spawn_blocking(move || seal(&pin, &uid_for_seal, &plain, PBKDF2_ROUNDS))
+        .await
+        .map_err(|e| e.to_string())??;
+    let doc = to_document(&blob, &crate::relay_usage::flush());
+    let response = http()
+        .patch(config.doc_url(&uid))
+        .bearer_auth(token)
+        .json(&doc)
+        .send()
+        .await
+        .map_err(|e| format!("No connection to Firebase: {e}"))?;
+    if response.status().is_success() {
+        Ok(())
+    } else {
+        Err(firebase_error(&response.json().await.unwrap_or_default()))
+    }
+}
+
+/// Reads `/users/{uid}`, decrypts with `pin` and saves the keys locally.
+pub async fn restore(config: &FirebaseConfig, pin: &str) -> Result<SyncedSettings, String> {
+    let (token, uid) = id_token(config).await?;
+    let response = http()
+        .get(config.doc_url(&uid))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| format!("No connection to Firebase: {e}"))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err("No synced settings yet. Upload from your other PC first.".into());
+    }
+    let ok = response.status().is_success();
+    let doc: Value = response.json().await.map_err(|e| e.to_string())?;
+    if !ok {
+        return Err(firebase_error(&doc));
+    }
+    let blob = from_document(&doc).ok_or("No synced settings yet. Upload from your other PC first.")?;
+    let pin = pin.to_owned();
+    let plain = tokio::task::spawn_blocking(move || open(&pin, &uid, &blob))
+        .await
+        .map_err(|e| e.to_string())??;
+    let settings: SyncedSettings = serde_json::from_slice(&plain).map_err(|_| "The backup is damaged.")?;
+    store::set_many(&[
+        (store::CLOUDFLARE_KEY_ID, settings.cloudflare_key_id.as_deref().unwrap_or("")),
+        (store::CLOUDFLARE_API_TOKEN, settings.cloudflare_api_token.as_deref().unwrap_or("")),
+        (store::CUSTOM_RELAY_SECRET, settings.custom_relay_secret.as_deref().unwrap_or("")),
+    ])?;
+    Ok(SyncedSettings { cloudflare_api_token: None, custom_relay_secret: None, ..settings })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROUNDS: u32 = 1_000; // Fast in tests; production uses PBKDF2_ROUNDS.
+
+    #[test]
+    fn sealed_settings_round_trip_with_the_right_pin() {
+        let plain = br#"{"cloudflare_api_token":"tok"}"#;
+        let blob = seal("246810", "uid-1", plain, ROUNDS).unwrap();
+        assert!(!blob.data.contains("tok"), "ciphertext must not leak the token");
+        assert_eq!(open("246810", "uid-1", &blob).unwrap(), plain);
+    }
+
+    #[test]
+    fn wrong_pin_or_other_account_is_rejected() {
+        let blob = seal("246810", "uid-1", b"secret", ROUNDS).unwrap();
+        assert_eq!(open("135790", "uid-1", &blob), Err("Wrong Sync PIN.".into()));
+        assert_eq!(open("246810", "uid-2", &blob), Err("Wrong Sync PIN.".into()));
+        let mut tampered = blob.clone();
+        tampered.data.replace_range(0..1, if tampered.data.starts_with('A') { "B" } else { "A" });
+        assert!(open("246810", "uid-1", &tampered).is_err());
+    }
+
+    #[test]
+    fn each_seal_uses_fresh_salt_and_nonce() {
+        let a = seal("246810", "u", b"x", ROUNDS).unwrap();
+        let b = seal("246810", "u", b"x", ROUNDS).unwrap();
+        assert_ne!((a.salt, a.nonce), (b.salt, b.nonce));
+    }
+
+    #[test]
+    fn short_pins_are_refused() {
+        assert!(seal("12345", "u", b"x", ROUNDS).is_err());
+    }
+
+    #[test]
+    fn firestore_document_carries_only_ciphertext_and_usage() {
+        let blob = seal("246810", "u", b"top secret token", ROUNDS).unwrap();
+        let usage = crate::relay_usage::MonthUsage { month: "2026-12".into(), bytes: 42 };
+        let doc = to_document(&blob, &usage);
+        let text = doc.to_string();
+        assert!(!text.contains("top secret"));
+        assert_eq!(doc.pointer("/fields/usage_bytes/integerValue"), Some(&json!("42")));
+        assert_eq!(from_document(&doc), Some(blob));
+    }
+
+    #[test]
+    fn config_needs_a_project_and_key() {
+        let dir = std::env::temp_dir().join(format!("vmax-fb-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("firebase.config.json"), r#"{"apiKey":"k","projectId":"my-proj-1"}"#).unwrap();
+        let config = FirebaseConfig::load(Some(&dir)).unwrap();
+        assert!(config.doc_url("abc").ends_with("/projects/my-proj-1/databases/(default)/documents/users/abc"));
+        std::fs::write(dir.join("firebase.config.json"), r#"{"apiKey":"k","projectId":"bad/../x"}"#).unwrap();
+        assert!(FirebaseConfig::load(Some(&dir)).is_none() || option_env!("VMAX_FIREBASE_PROJECT_ID").is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

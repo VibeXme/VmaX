@@ -91,7 +91,9 @@ impl RtcLink {
         let (candidates, turn) = tokio::join!(
             crate::wan_transport::gather_candidates_with_upnp(&udp, stun, config.enable_stun && !relay_only),
             async {
-                if let Some(grant) = grant
+                // "Force Custom Relay" skips the shared regional relay.
+                if !config.relay_plan.prefer_custom
+                    && let Some(grant) = grant
                     && grant.expires_at
                         > std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
@@ -108,7 +110,7 @@ impl RtcLink {
                 {
                     return Some(turn);
                 }
-                TurnRelay::configured(config.custom_turn.clone()).await
+                TurnRelay::configured(config.custom_turn.clone(), config.relay_plan.clone()).await
             },
         );
         let own_turn = turn.as_ref().and_then(TurnRelay::local_addr);

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   ChevronDown,
   Cpu,
@@ -10,6 +11,7 @@ import {
   MousePointer,
   Network,
   RotateCcw,
+  Server,
   Settings,
   SlidersHorizontal,
   ShieldCheck,
@@ -32,7 +34,20 @@ import { SpeedometerSvg } from "./BitrateGauge";
 import { MAX_STREAM_BITRATE_MBPS, STREAM_FRAMERATES } from "../config/defaults";
 import { PERFORMANCE_MODES, performanceModeOf, performanceModePatch, type SettingsPreset } from "../config/presets";
 
-type SettingsTab = "general" | "video" | "client" | "network_audio" | "customization" | "connections" | "advanced" | "controller";
+type SettingsTab = "general" | "video" | "client" | "network_audio" | "relay" | "customization" | "connections" | "advanced" | "controller";
+
+interface RelaySecretsStatus {
+  cloudflare_key_id: boolean;
+  cloudflare_api_token: boolean;
+  custom_relay_secret: boolean;
+  usage: { month: string; bytes: number; warn: boolean; over_pause_limit: boolean };
+}
+
+interface SyncStatus {
+  configured: boolean;
+  signed_in: boolean;
+  email: string | null;
+}
 
 interface SettingsModalProps {
   initialTab: SettingsTab;
@@ -85,6 +100,11 @@ const CATEGORIES: readonly {
     id: "network_audio",
     label: "Network & Audio",
     icon: Network,
+  },
+  {
+    id: "relay",
+    label: "Relay",
+    icon: Server,
   },
   {
     id: "customization",
@@ -332,6 +352,55 @@ export function SettingsModal({
   const [activeTab, setActiveTab] = useState<SettingsTab>("video");
   const [turnTesting, setTurnTesting] = useState(false);
   const [turnTestResult, setTurnTestResult] = useState<string | null>(null);
+  const [relayStatus, setRelayStatus] = useState<RelaySecretsStatus | null>(null);
+  const [relayKeyId, setRelayKeyId] = useState("");
+  const [relayApiToken, setRelayApiToken] = useState("");
+  const [relayCustomSecret, setRelayCustomSecret] = useState("");
+  const [relayBusy, setRelayBusy] = useState(false);
+  const [relayError, setRelayError] = useState<string | null>(null);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
+  const [syncPin, setSyncPin] = useState("");
+  const [syncEmail, setSyncEmail] = useState("");
+  const [syncPassword, setSyncPassword] = useState("");
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  useEffect(() => {
+    if (!open || activeTab !== "relay" || !hasTauriRuntime()) return;
+    void invoke<RelaySecretsStatus>("relay_secrets_status").then(setRelayStatus).catch(() => {});
+    void invoke<SyncStatus>("sync_status").then(setSyncStatus).catch(() => setSyncStatus(null));
+  }, [open, activeTab]);
+  // Only non-null fields change; "" deletes. Secret values never come back to the UI.
+  async function saveRelay(args: { cloudflareKeyId?: string | null; cloudflareApiToken?: string | null; customRelaySecret?: string | null }) {
+    setRelayBusy(true);
+    setRelayError(null);
+    try {
+      setRelayStatus(await invoke<RelaySecretsStatus>("save_relay_secrets", args));
+      return true;
+    } catch (error) {
+      setRelayError(String(error));
+      return false;
+    } finally {
+      setRelayBusy(false);
+    }
+  }
+  async function runSync(action: () => Promise<void | SyncStatus>, done?: string) {
+    setSyncBusy(true);
+    setSyncError(null);
+    setSyncNotice(null);
+    try {
+      const next = await action();
+      if (next) setSyncStatus(next);
+      else setSyncStatus(await invoke<SyncStatus>("sync_status"));
+      if (done) setSyncNotice(done);
+      return true;
+    } catch (error) {
+      setSyncError(String(error));
+      return false;
+    } finally {
+      setSyncBusy(false);
+    }
+  }
   async function testTurn() {
     setTurnTesting(true);
     setTurnTestResult(null);
@@ -838,6 +907,209 @@ export function SettingsModal({
                 </div>
               </>
             )}
+            {activeTab === "relay" && (
+              <>
+                <div className="flex items-center gap-2 text-xs font-medium uppercase tracking-widest text-zinc-500">
+                  <Server className="h-3.5 w-3.5 text-zinc-400" />
+                  <span>Relay</span>
+                </div>
+
+                <div className="space-y-3.5">
+                  <section className="vmax-preset-panel" aria-label="Host relay">
+                    <p className="text-sm font-semibold text-white">Host relay (free, your own keys)</p>
+                    <p className="text-xs text-zinc-500">
+                      Direct P2P is always tried first. A relay is used only when direct fails, or always when Force relay is on in Host options. Guests need no setup.
+                    </p>
+                  </section>
+
+                  <section className="vmax-preset-panel" aria-label="Cloudflare Realtime TURN">
+                    <p className="text-sm font-semibold text-white">Cloudflare Realtime TURN</p>
+                    <ol className="mt-2 list-decimal space-y-1 pl-5 text-xs text-zinc-400">
+                      <li>
+                        Open the Cloudflare dashboard, go to Realtime, then TURN Server, and create a TURN key (free up to 1,000 GB per month).{" "}
+                        <button type="button" onClick={() => void openUrl("https://dash.cloudflare.com/?to=/:account/calls").catch(() => {})}
+                          className="text-[var(--vmax-accent)] underline underline-offset-2 hover:opacity-80">Open dashboard</button>
+                      </li>
+                      <li>Copy the Turn Token ID and API Token.</li>
+                      <li>Paste them below and press Save.</li>
+                    </ol>
+                    <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                      <input className="min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-sm text-white" aria-label="Cloudflare Turn Token ID" type="password" autoComplete="off" spellCheck={false}
+                        placeholder={relayStatus?.cloudflare_key_id ? "Saved" : "Turn Token ID"}
+                        value={relayKeyId} onChange={(event) => setRelayKeyId(event.target.value)} />
+                      <input className="min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-sm text-white" aria-label="Cloudflare API token" type="password" autoComplete="off" spellCheck={false}
+                        placeholder={relayStatus?.cloudflare_api_token ? "Saved" : "API Token"}
+                        value={relayApiToken} onChange={(event) => setRelayApiToken(event.target.value)} />
+                    </div>
+                    <div className="mt-3 flex flex-wrap items-center gap-3">
+                      <button type="button" disabled={relayBusy}
+                        onClick={async () => {
+                          if (await saveRelay({ cloudflareKeyId: relayKeyId.trim() || null, cloudflareApiToken: relayApiToken.trim() || null })) {
+                            setRelayKeyId("");
+                            setRelayApiToken("");
+                          }
+                        }}
+                        className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white hover:bg-zinc-800 disabled:opacity-50">
+                        Save
+                      </button>
+                      {(relayStatus?.cloudflare_key_id || relayStatus?.cloudflare_api_token) && (
+                        <button type="button" disabled={relayBusy}
+                          onClick={async () => {
+                            if (await saveRelay({ cloudflareKeyId: "", cloudflareApiToken: "" })) {
+                              setRelayKeyId("");
+                              setRelayApiToken("");
+                            }
+                          }}
+                          className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-300 hover:bg-zinc-800 disabled:opacity-50">
+                          Remove
+                        </button>
+                      )}
+                    </div>
+                  </section>
+
+                  <section className="vmax-preset-panel" aria-label="Relay usage">
+                    <p className="text-sm font-semibold text-white">Usage</p>
+                    {relayStatus ? (
+                      <p role="status" className={`mt-1 text-xs ${relayStatus.usage.over_pause_limit ? "text-red-400" : relayStatus.usage.warn ? "text-amber-400" : "text-zinc-400"}`}>
+                        This month ({relayStatus.usage.month}): {(relayStatus.usage.bytes / 1e9).toFixed(1)} GB of 1,000 GB free
+                      </p>
+                    ) : (
+                      <p className="mt-1 text-xs text-zinc-500">Usage unavailable.</p>
+                    )}
+                    <label className="mt-3 flex items-center gap-2 text-xs text-zinc-300">
+                      <input type="checkbox" checked={config.network.pauseCloudflareAtLimit}
+                        onChange={(event) => onUpdateNetwork({ pauseCloudflareAtLimit: event.target.checked })} />
+                      Pause Cloudflare relay at 900 GB this month
+                    </label>
+                  </section>
+
+                  <section className="vmax-preset-panel" aria-label="Self-hosted relay">
+                    <p className="text-sm font-semibold text-white">Self-hosted relay</p>
+                    <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                      <input className="min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-sm text-white" aria-label="Self-hosted relay address" placeholder="relay.example.com:3479" autoCapitalize="none" spellCheck={false}
+                        value={config.network.customRelayUrl} onChange={(event) => onUpdateNetwork({ customRelayUrl: event.target.value })} />
+                      <input className="min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-sm text-white" aria-label="Self-hosted relay secret" type="password" autoComplete="off" spellCheck={false}
+                        placeholder={relayStatus?.custom_relay_secret ? "Saved" : "Shared secret (16+ characters)"}
+                        value={relayCustomSecret} onChange={(event) => setRelayCustomSecret(event.target.value)} />
+                    </div>
+                    <div className="mt-3 flex flex-wrap items-center gap-3">
+                      <button type="button" disabled={relayBusy}
+                        onClick={async () => {
+                          const secret = relayCustomSecret.trim();
+                          if (secret && secret.length < 16) {
+                            setRelayError("Shared secret must be at least 16 characters.");
+                            return;
+                          }
+                          if (await saveRelay({ customRelaySecret: secret || null })) setRelayCustomSecret("");
+                        }}
+                        className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white hover:bg-zinc-800 disabled:opacity-50">
+                        Save
+                      </button>
+                      {relayStatus?.custom_relay_secret && (
+                        <button type="button" disabled={relayBusy}
+                          onClick={async () => {
+                            if (await saveRelay({ customRelaySecret: "" })) setRelayCustomSecret("");
+                          }}
+                          className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-300 hover:bg-zinc-800 disabled:opacity-50">
+                          Remove
+                        </button>
+                      )}
+                    </div>
+                    <p className="mt-2 text-xs text-zinc-500">Run vmax-relay udp --secret TOKEN on any free VPS. See deploy/udp-relay/README.md.</p>
+                  </section>
+
+                  <section className="vmax-preset-panel" aria-label="Account sync">
+                    <p className="text-sm font-semibold text-white">Account sync (optional)</p>
+                    {!syncStatus ? (
+                      <p className="mt-1 text-xs text-zinc-500">Checking sync status…</p>
+                    ) : !syncStatus.configured ? (
+                      <p className="mt-1 text-xs text-zinc-500">Off: add firebase.config.json to enable (see firebase.config.example.json).</p>
+                    ) : syncStatus.signed_in ? (
+                      <div className="mt-2 flex flex-wrap items-center gap-3">
+                        <p className="text-xs text-zinc-400">Signed in{syncStatus.email ? ` as ${syncStatus.email}` : ""}.</p>
+                        <button type="button" disabled={syncBusy}
+                          onClick={() => void runSync(() => invoke<void>("sync_sign_out"), "Signed out.")}
+                          className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-300 hover:bg-zinc-800 disabled:opacity-50">
+                          Sign out
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                        <input className="min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-sm text-white" aria-label="Sync email" type="email" autoComplete="off" autoCapitalize="none" spellCheck={false} placeholder="Email"
+                          value={syncEmail} onChange={(event) => setSyncEmail(event.target.value)} />
+                        <input className="min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-sm text-white" aria-label="Sync password" type="password" autoComplete="off" placeholder="Password"
+                          value={syncPassword} onChange={(event) => setSyncPassword(event.target.value)} />
+                        <div className="flex flex-wrap items-center gap-3 sm:col-span-2">
+                          <button type="button" disabled={syncBusy || !syncEmail.trim() || !syncPassword}
+                            onClick={async () => {
+                              if (await runSync(() => invoke<SyncStatus>("sync_email_sign_in", { email: syncEmail.trim(), password: syncPassword, create: false }), "Signed in.")) setSyncPassword("");
+                            }}
+                            className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white hover:bg-zinc-800 disabled:opacity-50">
+                            Sign in
+                          </button>
+                          <button type="button" disabled={syncBusy || !syncEmail.trim() || !syncPassword}
+                            onClick={async () => {
+                              if (await runSync(() => invoke<SyncStatus>("sync_email_sign_in", { email: syncEmail.trim(), password: syncPassword, create: true }), "Account created.")) setSyncPassword("");
+                            }}
+                            className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white hover:bg-zinc-800 disabled:opacity-50">
+                            Create account
+                          </button>
+                          <button type="button" disabled={syncBusy}
+                            onClick={() => void runSync(() => invoke<SyncStatus>("sync_google_sign_in"))}
+                            className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-300 hover:bg-zinc-800 disabled:opacity-50">
+                            Sign in with Google
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {syncStatus?.configured && (
+                      <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                        <input className="min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-sm text-white" aria-label="Sync PIN" type="password" autoComplete="off" placeholder="Sync PIN (6+ chars)"
+                          value={syncPin} onChange={(event) => setSyncPin(event.target.value)} />
+                        <div className="flex flex-wrap items-center gap-3">
+                          <button type="button" disabled={syncBusy || syncPin.length < 6 || !syncStatus.signed_in}
+                            onClick={() => void runSync(() => invoke<void>("sync_upload", { pin: syncPin, customRelayUrl: config.network.customRelayUrl.trim() || null }), "Keys uploaded.")}
+                            className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white hover:bg-zinc-800 disabled:opacity-50">
+                            Upload
+                          </button>
+                          <button type="button" disabled={syncBusy || syncPin.length < 6 || !syncStatus.signed_in}
+                            onClick={async () => {
+                              setSyncBusy(true);
+                              setSyncError(null);
+                              setSyncNotice(null);
+                              try {
+                                const url = await invoke<string | null>("sync_restore", { pin: syncPin });
+                                if (url) {
+                                  onUpdateNetwork({ customRelayUrl: url });
+                                  setSyncNotice("Keys restored. Relay address updated.");
+                                } else {
+                                  setSyncNotice("Keys restored.");
+                                }
+                                setRelayStatus(await invoke<RelaySecretsStatus>("relay_secrets_status"));
+                              } catch (error) {
+                                setSyncError(String(error));
+                              } finally {
+                                setSyncBusy(false);
+                              }
+                            }}
+                            className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white hover:bg-zinc-800 disabled:opacity-50">
+                            Restore
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {syncStatus?.configured && (
+                      <p className="mt-2 text-xs text-zinc-500">Your keys are encrypted with your PIN on this PC; Firebase only stores ciphertext. Lost PIN = re-enter keys.</p>
+                    )}
+                    {syncError && <p role="alert" className="mt-2 text-xs text-red-400">{syncError}</p>}
+                    {syncNotice && !syncError && <p role="status" className="mt-2 text-xs text-zinc-400">{syncNotice}</p>}
+                  </section>
+
+                  {relayError && <p role="alert" className="text-xs text-red-400">{relayError}</p>}
+                </div>
+              </>
+            )}
+
             {activeTab === "network_audio" && (
               <>
                 <div className="flex items-center gap-2 text-xs font-medium uppercase tracking-widest text-zinc-500">

@@ -48,3 +48,7 @@ local.properties
 graphify-out
 .freebuff
 ~
+
+# Local secrets: never commit
+.env
+firebase.config.json

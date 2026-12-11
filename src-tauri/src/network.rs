@@ -301,6 +301,9 @@ pub struct NetworkConfig {
     /// User TURN relay as (turn:host:port, username, password); keeps relayed sessions on UDP.
     #[serde(skip)]
     pub custom_turn: Option<(String, String, String)>,
+    /// Host-provided relays (Cloudflare key, self-hosted relay); read from the secret store.
+    #[serde(skip)]
+    pub(crate) relay_plan: crate::turn_relay::RelayPlan,
 }
 
 impl Default for NetworkConfig {
@@ -308,9 +311,10 @@ impl Default for NetworkConfig {
         Self {
             signaling_url: "ws://127.0.0.1:8787".to_string(),
             advertised_signaling_url: None,
+            // Cloudflare's anycast STUN is nearest for most users; Google is the fallback.
             stun_servers: vec![
-                "stun.l.google.com:19302".to_string(),
                 "stun.cloudflare.com:3478".to_string(),
+                "stun.l.google.com:19302".to_string(),
             ],
             enable_stun: true,
             relay_only: false,
@@ -337,6 +341,7 @@ impl Default for NetworkConfig {
             invited_client: None,
             host_room_code: None,
             custom_turn: None,
+            relay_plan: Default::default(),
         }
     }
 }
@@ -1426,7 +1431,7 @@ async fn run_p2p_session(
     let mut turn_task = (role == SessionRole::Host
         && public_signaling
         && config.protocol == TransportProtocol::Quic)
-        .then(|| tokio::spawn(crate::turn_relay::TurnRelay::configured(config.custom_turn.clone())));
+        .then(|| tokio::spawn(crate::turn_relay::TurnRelay::configured(config.custom_turn.clone(), config.relay_plan.clone())));
     let candidates: IceCandidates = if relay_only {
         IceCandidates {
             local_addr: udp_socket.local_addr()?,
@@ -1707,7 +1712,7 @@ async fn run_p2p_session(
         mutual_auth,
         peer_candidates: &candidates,
     };
-    let probe_socket = (!relay_only && (!candidates.is_empty() || peer_turn.is_some()) && relay.is_some())
+    let mut probe_socket = (!relay_only && (!candidates.is_empty() || peer_turn.is_some()) && relay.is_some())
         .then(|| {
             socket2::SockRef::from(&udp_socket)
                 .try_clone()
@@ -1732,7 +1737,26 @@ async fn run_p2p_session(
             if matches!(result, Err(NetworkError::Cancelled)) {
                 return Err(NetworkError::Cancelled);
             }
-            if agree_direct(signaling, result.is_ok(), &mut shutdown_rx).await? {
+            // Direct wins unless its first round trips show heavy loss or a huge RTT and a relay is ready.
+            let keep_direct = result.as_ref().is_ok_and(|(_, connection)| {
+                use crate::path_policy::{DirectProbe, Path, RelayMode, choose, loss_pct};
+                let stats = connection.stats();
+                let probe = DirectProbe {
+                    rtt_ms: connection.rtt().as_millis().min(u128::from(u32::MAX)) as u32,
+                    loss_pct: loss_pct(stats.path.sent_packets, stats.path.lost_packets),
+                };
+                let mode = if relay_only { RelayMode::ForceRelay } else { RelayMode::Auto };
+                let path = choose(mode, Some(probe), turn.is_some() || peer_turn.is_some());
+                if path != Path::Direct {
+                    tracing::info!(?probe, "direct path rejected; using the relay");
+                }
+                path == Path::Direct
+            });
+            if result.is_ok() && !keep_direct {
+                // Stay on the relay instead of upgrading straight back to the rejected path.
+                probe_socket = None;
+            }
+            if agree_direct(signaling, keep_direct, &mut shutdown_rx).await? {
                 attempt = Some(result?);
             }
         }
@@ -2061,6 +2085,8 @@ struct SessionCounters {
     input_events_tx: AtomicU64,
     input_events_rx: AtomicU64,
     peer_frames_dropped: AtomicU64,
+    /// Highest relative-motion input seq accepted, +1 (0 = none yet).
+    last_relative_input: AtomicU64,
 }
 
 impl Default for SessionCounters {
@@ -2079,6 +2105,7 @@ impl Default for SessionCounters {
             input_events_tx: AtomicU64::new(0),
             input_events_rx: AtomicU64::new(0),
             peer_frames_dropped: AtomicU64::new(0),
+            last_relative_input: AtomicU64::new(0),
         }
     }
 }
@@ -2222,13 +2249,18 @@ fn handle_inbound_media_datagram(
             }
             Err(e) => debug!(error = %e, "malformed audio datagram ignored"),
         },
-        Ok(ChannelId::Input) => match InputPacket::decode(dgram) {
-            Ok(pkt) => {
+        Ok(ChannelId::Input) => {
+            // Relative motion carries the two previous moves, so one lost datagram loses no motion.
+            let stored = counters.last_relative_input.load(Ordering::Relaxed);
+            let mut last = stored.checked_sub(1);
+            crate::net::hybrid::motion::receive(dgram, &mut last, |pkt| {
                 counters.input_events_rx.fetch_add(1, Ordering::Relaxed);
                 let _ = event_tx.send(NetworkEvent::InputEventReceived(pkt));
+            });
+            if let Some(seq) = last {
+                counters.last_relative_input.store(seq + 1, Ordering::Relaxed);
             }
-            Err(e) => debug!(error = %e, "malformed input datagram ignored"),
-        },
+        }
         Ok(ChannelId::Feedback) => {
             if let Some(packet) = crate::congestion::FeedbackPacket::decode_datagram(dgram) {
                 if let Some(sink) = feedback_sink {
@@ -2890,6 +2922,7 @@ async fn run_quic_multiplex_loop(
     let mut video_recovery = VideoRecovery::default();
     let mut last_keyframe_sent = None::<Instant>;
     let mut direct = originally_direct;
+    let mut relative_motion = crate::net::hybrid::motion::History::default();
 
     let res = loop {
         tokio::select! {
@@ -3078,7 +3111,7 @@ async fn run_quic_multiplex_loop(
                 let permit = reliable_input_tx.reserve().await.ok()?;
                 Some((input_rx.recv().await?, permit))
             } => {
-                let bytes = input.encode();
+                let bytes = relative_motion.encode(input);
                 let datagram_fits = conn.max_datagram_size().is_some_and(|m| m >= bytes.len());
                 let lossy_realtime = matches!(
                     input.event,

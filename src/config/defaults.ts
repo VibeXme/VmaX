@@ -46,7 +46,8 @@ export const DEFAULT_VMAX_CONFIG: VmaXConfig = {
   video: {
     resolution: "1080p",
     framerate: 60,
-    bitrateMbps: 40,
+    // 12 Mbps keeps 1080p60 HEVC sharp while leaving headroom on a 30 Mbps uplink.
+    bitrateMbps: 12,
     hostUploadMbps: 30,
     strictQuality: false,
     encoder: "hardware",
@@ -75,11 +76,13 @@ export const DEFAULT_VMAX_CONFIG: VmaXConfig = {
     protocol: "auto",
     // Parity shards are cheap insurance on the relayed path, where one lost
     // packet is a TCP retransmit stall rather than an isolated datagram.
-    fecRedundancyPct: 5,
+    fecRedundancyPct: 12,
     hardwareCursor: true,
     // Complete frames bypass the repair window. ~2 frames covers internet jitter.
     packetWindowMs: 30,
     congestionSensitivity: "low_latency",
+    customRelayUrl: "",
+    pauseCloudflareAtLimit: true,
   },
   customization: {
     statsOverlay: true,
@@ -349,6 +352,8 @@ function loadSavedConfig(): VmaXConfig {
         turnServer: typeof n.turnServer === "string" ? n.turnServer : "",
         turnUsername: typeof n.turnUsername === "string" ? n.turnUsername : "",
         turnPassword: typeof n.turnPassword === "string" ? n.turnPassword : "",
+        customRelayUrl: typeof n.customRelayUrl === "string" ? n.customRelayUrl : "",
+        pauseCloudflareAtLimit: asBoolean(n.pauseCloudflareAtLimit, true),
       },
       customization: {
         statsOverlay: asBoolean(c.statsOverlay, DEFAULT_VMAX_CONFIG.customization.statsOverlay),

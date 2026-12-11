@@ -180,9 +180,9 @@ fn default_frame_pacing() -> FramePacing {
 }
 
 fn default_fec_pct() -> u8 {
-    // Match the frontend default preset; 10% parity on a 20 Mbps budget is
-    // pure overhead on a path that already carries 2 frame intervals of slack.
-    5
+    // Match the frontend default: ~12% parity heals 1-3% long-distance loss
+    // without waiting a round trip for a resend.
+    12
 }
 
 fn default_sharpness() -> u8 {
@@ -223,6 +223,12 @@ pub struct StartSessionParams {
     pub turn_password: String,
     #[serde(default)]
     pub relay_only: bool,
+    /// Self-hosted `vmax-relay udp` address (`host:port`); its secret stays in the secret store.
+    #[serde(default)]
+    pub custom_relay_url: String,
+    /// Stop using the host's Cloudflare TURN key at 900 GB this month.
+    #[serde(default = "default_true")]
+    pub pause_cloudflare_at_limit: bool,
     pub max_bitrate_mbps: u32,
     #[serde(default = "default_upload_mbps")]
     pub host_upload_mbps: u32,
@@ -702,8 +708,114 @@ fn build_network_config(effective_signaling: String, params: &StartSessionParams
         custom_turn: (!params.turn_server.trim().is_empty()).then(|| {
             (params.turn_server.clone(), params.turn_username.clone(), params.turn_password.clone())
         }),
+        relay_plan: if role == SessionRole::Host { host_relay_plan(params) } else { Default::default() },
         ..Default::default()
     }
+}
+
+/// The host's own relays. Keys come from the local secret store, never from the webview.
+fn host_relay_plan(params: &StartSessionParams) -> crate::turn_relay::RelayPlan {
+    use crate::secret_store as store;
+    let url = params.custom_relay_url.trim();
+    crate::turn_relay::RelayPlan {
+        cloudflare: store::get(store::CLOUDFLARE_KEY_ID).zip(store::get(store::CLOUDFLARE_API_TOKEN)),
+        custom_relay: (!url.is_empty())
+            .then(|| store::get(store::CUSTOM_RELAY_SECRET).map(|secret| (url.to_owned(), secret)))
+            .flatten(),
+        prefer_custom: params.relay_only,
+        pause_cloudflare_at_limit: params.pause_cloudflare_at_limit,
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct RelaySecretsStatus {
+    cloudflare_key_id: bool,
+    cloudflare_api_token: bool,
+    custom_relay_secret: bool,
+    usage: crate::relay_usage::UsageStatus,
+}
+
+fn firebase_config(app: &AppHandle) -> Option<crate::cloud_sync::FirebaseConfig> {
+    crate::cloud_sync::FirebaseConfig::load(app.path().app_local_data_dir().ok().as_deref())
+}
+
+fn sync_config(app: &AppHandle) -> Result<crate::cloud_sync::FirebaseConfig, String> {
+    firebase_config(app).ok_or_else(|| "Account sync is off: add firebase.config.json (see firebase.config.example.json).".into())
+}
+
+/// Optional account sync status. VmaX works fully without it.
+#[tauri::command]
+pub fn sync_status(app: AppHandle) -> crate::cloud_sync::SyncStatus {
+    crate::cloud_sync::status(firebase_config(&app).as_ref())
+}
+
+#[tauri::command]
+pub async fn sync_email_sign_in(app: AppHandle, email: String, password: String, create: bool) -> Result<crate::cloud_sync::SyncStatus, String> {
+    crate::cloud_sync::email_auth(&sync_config(&app)?, &email, &password, create).await
+}
+
+#[tauri::command]
+pub async fn sync_google_sign_in(app: AppHandle) -> Result<crate::cloud_sync::SyncStatus, String> {
+    use tauri_plugin_opener::OpenerExt;
+    let config = sync_config(&app)?;
+    crate::cloud_sync::google_auth(&config, |url| app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())).await
+}
+
+#[tauri::command]
+pub fn sync_sign_out() -> Result<(), String> {
+    crate::cloud_sync::sign_out()
+}
+
+/// Encrypts the relay keys with the Sync PIN and uploads only the ciphertext.
+#[tauri::command]
+pub async fn sync_upload(app: AppHandle, pin: String, custom_relay_url: Option<String>) -> Result<(), String> {
+    crate::cloud_sync::upload(&sync_config(&app)?, &pin, custom_relay_url).await
+}
+
+/// Downloads and decrypts the relay keys into the local secret store. Returns only the relay URL.
+#[tauri::command]
+pub async fn sync_restore(app: AppHandle, pin: String) -> Result<Option<String>, String> {
+    Ok(crate::cloud_sync::restore(&sync_config(&app)?, &pin).await?.custom_relay_url)
+}
+
+/// Which relay keys are saved (never their values) and this month's Cloudflare usage.
+#[tauri::command]
+pub fn relay_secrets_status() -> RelaySecretsStatus {
+    use crate::secret_store as store;
+    RelaySecretsStatus {
+        cloudflare_key_id: store::has(store::CLOUDFLARE_KEY_ID),
+        cloudflare_api_token: store::has(store::CLOUDFLARE_API_TOKEN),
+        custom_relay_secret: store::has(store::CUSTOM_RELAY_SECRET),
+        usage: crate::relay_usage::status(),
+    }
+}
+
+/// Saves relay keys. `None` leaves a key unchanged; an empty string deletes it.
+#[tauri::command]
+pub fn save_relay_secrets(
+    cloudflare_key_id: Option<String>,
+    cloudflare_api_token: Option<String>,
+    custom_relay_secret: Option<String>,
+) -> Result<RelaySecretsStatus, String> {
+    use crate::secret_store as store;
+    if let Some(secret) = custom_relay_secret.as_deref()
+        && !secret.is_empty()
+        && secret.len() < crate::vmax_relay_wire::MIN_SECRET_LEN
+    {
+        return Err(format!("The relay secret needs at least {} characters.", crate::vmax_relay_wire::MIN_SECRET_LEN));
+    }
+    let mut entries = Vec::new();
+    for (name, value) in [
+        (store::CLOUDFLARE_KEY_ID, &cloudflare_key_id),
+        (store::CLOUDFLARE_API_TOKEN, &cloudflare_api_token),
+        (store::CUSTOM_RELAY_SECRET, &custom_relay_secret),
+    ] {
+        if let Some(value) = value {
+            entries.push((name, value.trim()));
+        }
+    }
+    store::set_many(&entries)?;
+    Ok(relay_secrets_status())
 }
 
 /// Serializes a reassembled video frame with a fixed 16-byte header for zero-overhead

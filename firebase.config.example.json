@@ -1,0 +1,6 @@
+{
+  "apiKey": "YOUR_FIREBASE_WEB_API_KEY",
+  "projectId": "your-firebase-project-id",
+  "googleClientId": "OPTIONAL_DESKTOP_OAUTH_CLIENT_ID.apps.googleusercontent.com",
+  "googleClientSecret": "OPTIONAL_DESKTOP_OAUTH_CLIENT_SECRET"
+}

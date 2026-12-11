@@ -1,13 +1,16 @@
 export type SessionRole = "host" | "client";
 export type ConnectionPath = "direct_lan" | "lan_raw_udp" | "direct_raw_udp" | "direct_internet" | "turn" | "relay";
 
-export function connectionPathLabel(path: ConnectionPath | null | undefined, relayed: boolean) {
+export function connectionPathLabel(path: ConnectionPath | null | undefined, relayed: boolean, peerAddr?: string | null) {
   if (path === "turn") return "UDP Relay";
   if (relayed || path === "relay") return "Relay";
   if (path === "direct_lan") return "Direct LAN";
   if (path === "lan_raw_udp") return "LAN Raw UDP";
-  if (path === "direct_raw_udp") return "Direct P2P";
-  if (path === "direct_internet") return "Direct P2P";
+  if (path === "direct_raw_udp" || path === "direct_internet") {
+    if (!peerAddr) return "Direct P2P";
+    // "[v6]:port" or a bare IPv6 host has more than one ':'; "v4:port" has exactly one.
+    return peerAddr.startsWith("[") || peerAddr.split(":").length > 2 ? "Direct IPv6" : "Direct IPv4";
+  }
   return "Direct";
 }
 
@@ -229,6 +232,10 @@ export interface NetworkSettings {
   turnServer?: string;
   turnUsername?: string;
   turnPassword?: string;
+  /** Self-hosted UDP relay host:port (vmax-relay). Empty = unused. */
+  customRelayUrl: string;
+  /** Stop using the Cloudflare TURN relay once this month's usage nears the free cap. */
+  pauseCloudflareAtLimit: boolean;
 }
 
 export interface CustomizationSettings {

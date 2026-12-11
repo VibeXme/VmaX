@@ -509,6 +509,8 @@ export function App() {
       audio_bitrate_kbps: config.audio.bitrateKbps,
       fec_redundancy_pct: config.network.fecRedundancyPct,
       hardware_cursor: config.network.hardwareCursor,
+      custom_relay_url: config.network.customRelayUrl.trim(),
+      pause_cloudflare_at_limit: config.network.pauseCloudflareAtLimit,
     };
   }
 
@@ -914,6 +916,7 @@ export function App() {
             connectionPath={telemetry.connection_path}
             resolution={config.video.resolution}
             pingMs={livePingMs}
+            activePeerAddr={telemetry?.active_peer_addr}
             packetLossPct={telemetry.peer_packet_loss_pct ?? undefined}
             videoPacketsReceived={telemetry.video_packets_rx ?? 0}
             droppedFrames={telemetry.video_frames_dropped}

@@ -11,7 +11,8 @@ mod turn_tls;
 
 const ALLOCATION_TIMEOUT: Duration = Duration::from_millis(1500);
 const CLOUDFLARE_TIMEOUT: Duration = Duration::from_secs(2);
-const CLOUDFLARE_TTL_SECONDS: u32 = 86_400;
+// Short-lived: a leaked credential stops working within two hours.
+const CLOUDFLARE_TTL_SECONDS: u32 = 7_200;
 const MAX_CREDENTIAL_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_TURN_ENDPOINTS: usize = 4;
 const TURN_SEND_QUEUE: usize = 256;
@@ -139,8 +140,21 @@ async fn fetch_cloudflare_credentials(endpoint: Url, token: &str) -> Option<Vec<
 }
 
 pub(crate) struct TurnRelay {
-    client: Client,
+    client: Option<Client>,
     allocation: Option<Arc<dyn Conn + Send + Sync>>,
+}
+
+/// The host's own relays, read from the local secret store at session start.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RelayPlan {
+    /// Cloudflare Realtime TURN `(key id, API token)`.
+    pub cloudflare: Option<(String, String)>,
+    /// Self-hosted `vmax-relay udp` as `(host:port, shared secret)`.
+    pub custom_relay: Option<(String, String)>,
+    /// "Force Custom Relay": try the self-hosted relay before Cloudflare.
+    pub prefer_custom: bool,
+    /// Stop using Cloudflare once this month reaches 900 GB.
+    pub pause_cloudflare_at_limit: bool,
 }
 
 impl TurnRelay {
@@ -176,7 +190,7 @@ impl TurnRelay {
         .and_then(Result::ok)
     }
 
-    pub(crate) async fn configured(custom: Option<(String, String, String)>) -> Option<Self> {
+    pub(crate) async fn configured(custom: Option<(String, String, String)>, plan: RelayPlan) -> Option<Self> {
         if let Some((url, username, password)) = custom {
             let url = url.trim();
             let url = if url.starts_with("turn:") { url.to_owned() } else { format!("turn:{url}") };
@@ -190,18 +204,45 @@ impl TurnRelay {
                 None => tracing::warn!(%url, "Custom TURN server must look like turn:host:3478"),
             }
         }
-        if let (Ok(key_id), Ok(token)) = (
-            std::env::var("VMAX_CLOUDFLARE_TURN_KEY_ID"),
-            std::env::var("VMAX_CLOUDFLARE_TURN_API_TOKEN"),
-        ) {
-            if let Some(endpoint) = cloudflare_endpoint(&key_id)
+        let custom_relay = || async {
+            let (server, secret) = plan.custom_relay.as_ref()?;
+            match timeout(ALLOCATION_TIMEOUT * 2, crate::vmax_relay_client::VmaxRelayConn::allocate(server, secret)).await {
+                Ok(Ok(conn)) => Some(Self { client: None, allocation: Some(Arc::new(conn)) }),
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "Custom VmaX relay did not open a port");
+                    None
+                }
+                Err(_) => {
+                    tracing::warn!("Custom VmaX relay did not answer in time");
+                    None
+                }
+            }
+        };
+        if plan.prefer_custom && let Some(relay) = custom_relay().await {
+            return Some(relay);
+        }
+        let cloudflare = plan.cloudflare.clone().or_else(|| {
+            Some((
+                std::env::var("VMAX_CLOUDFLARE_TURN_KEY_ID").ok()?,
+                std::env::var("VMAX_CLOUDFLARE_TURN_API_TOKEN").ok()?,
+            ))
+        });
+        if let Some((key_id, token)) = cloudflare {
+            if crate::relay_usage::cloudflare_paused(plan.pause_cloudflare_at_limit) {
+                tracing::warn!("Cloudflare TURN paused: this month's relayed traffic reached 900 GB");
+            } else if let Some(endpoint) = cloudflare_endpoint(&key_id)
                 && !token.is_empty()
                 && let Some(credentials) = fetch_cloudflare_credentials(endpoint, &token).await
-                && let Some(relay) = Self::first_available(credentials).await
+                && let Some(mut relay) = Self::first_available(credentials).await
             {
+                relay.count_cloudflare_usage();
                 return Some(relay);
+            } else {
+                tracing::debug!("Managed TURN unavailable; trying the configured fallback");
             }
-            tracing::debug!("Managed TURN unavailable; trying the configured fallback");
+        }
+        if !plan.prefer_custom && let Some(relay) = custom_relay().await {
+            return Some(relay);
         }
 
         Self::first_available(vec![TurnCredentials {
@@ -258,15 +299,20 @@ impl TurnRelay {
         })
         .await
         .map_err(io::Error::other)?;
-        let mut relay = Self {
-            client,
-            allocation: None,
-        };
-        relay.client.listen().await.map_err(io::Error::other)?;
-        let allocation = relay.client.allocate().await.map_err(io::Error::other)?;
+        client.listen().await.map_err(io::Error::other)?;
+        let allocation = client.allocate().await.map_err(io::Error::other)?;
         allocation.local_addr().map_err(io::Error::other)?;
-        relay.allocation = Some(Arc::new(QueuedSend::new(Arc::new(allocation))));
-        Ok(relay)
+        Ok(Self {
+            client: Some(client),
+            allocation: Some(Arc::new(QueuedSend::new(Arc::new(allocation)))),
+        })
+    }
+
+    /// Wraps the allocation so its traffic counts toward the monthly Cloudflare budget.
+    fn count_cloudflare_usage(&mut self) {
+        if let Some(inner) = self.allocation.take() {
+            self.allocation = Some(Arc::new(Counted { inner }));
+        }
     }
 
     pub(crate) fn conn(&self) -> Arc<dyn Conn + Send + Sync> {
@@ -333,16 +379,66 @@ impl Conn for QueuedSend {
     }
 }
 
+/// Counts relayed bytes for the monthly Cloudflare budget.
+struct Counted {
+    inner: Arc<dyn Conn + Send + Sync>,
+}
+
+#[async_trait::async_trait]
+impl Conn for Counted {
+    async fn connect(&self, addr: SocketAddr) -> webrtc_util::Result<()> {
+        self.inner.connect(addr).await
+    }
+    async fn recv(&self, buf: &mut [u8]) -> webrtc_util::Result<usize> {
+        let len = self.inner.recv(buf).await?;
+        crate::relay_usage::add(true, len as u64);
+        Ok(len)
+    }
+    async fn recv_from(&self, buf: &mut [u8]) -> webrtc_util::Result<(usize, SocketAddr)> {
+        let (len, from) = self.inner.recv_from(buf).await?;
+        crate::relay_usage::add(true, len as u64);
+        Ok((len, from))
+    }
+    async fn send(&self, buf: &[u8]) -> webrtc_util::Result<usize> {
+        let len = self.inner.send(buf).await?;
+        crate::relay_usage::add(true, len as u64);
+        Ok(len)
+    }
+    async fn send_to(&self, buf: &[u8], target: SocketAddr) -> webrtc_util::Result<usize> {
+        let len = self.inner.send_to(buf, target).await?;
+        crate::relay_usage::add(true, len as u64);
+        Ok(len)
+    }
+    fn local_addr(&self) -> webrtc_util::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        self.inner.remote_addr()
+    }
+    async fn close(&self) -> webrtc_util::Result<()> {
+        self.inner.close().await
+    }
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
+    }
+}
+
 impl Drop for TurnRelay {
     fn drop(&mut self) {
-        let client = self.client.clone();
+        let client = self.client.take();
         let allocation = self.allocation.take();
+        let counted = allocation.as_ref().is_some_and(|a| a.as_any().is::<Counted>());
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 if let Some(allocation) = allocation {
                     let _ = timeout(Duration::from_secs(1), allocation.close()).await;
                 }
-                let _ = client.close().await;
+                if let Some(client) = client {
+                    let _ = client.close().await;
+                }
+                if counted {
+                    crate::relay_usage::flush();
+                }
             });
         }
     }
@@ -508,7 +604,7 @@ mod tests {
                         .to_ascii_lowercase()
                         .contains("\r\nauthorization: bearer token\r\n")
                 );
-                assert!(request.ends_with(r#"{"ttl":86400}"#));
+                assert!(request.ends_with(r#"{"ttl":7200}"#));
                 let body = json!({"iceServers": [{
                     "urls": [format!("turn:{idle_turn_addr}"), format!("turn:{server_addr}")],
                     "username": "viewer",
