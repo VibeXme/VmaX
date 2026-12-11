@@ -409,6 +409,29 @@ export function SettingsModal({
       setSyncBusy(false);
     }
   }
+  // Pulls the encrypted relay keys from the account onto this PC.
+  async function restoreKeys(afterSignIn = false) {
+    setSyncBusy(true);
+    setSyncError(null);
+    try {
+      const url = await invoke<string | null>("sync_restore", { pin: syncPin });
+      if (url) onUpdateNetwork({ customRelayUrl: url });
+      setSyncNotice(afterSignIn ? "Signed in. Your relay keys are ready on this PC." : url ? "Keys restored. Relay address updated." : "Keys restored.");
+      setRelayStatus(await invoke<RelaySecretsStatus>("relay_secrets_status"));
+    } catch (error) {
+      const message = String(error);
+      // A new account has nothing to restore yet: not an error right after sign-in.
+      if (afterSignIn && message.includes("No synced settings")) setSyncNotice("Signed in. Save relay keys below, then press Upload.");
+      else setSyncError(message);
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+  async function signIn(action: () => Promise<SyncStatus>, done: string) {
+    const ok = await runSync(action, done);
+    if (ok && syncPin.length >= 6) await restoreKeys(true);
+    return ok;
+  }
   async function testTurn() {
     setTurnTesting(true);
     setTurnTestResult(null);
@@ -1117,20 +1140,20 @@ export function SettingsModal({
                         <div className="flex flex-wrap items-center gap-3 sm:col-span-2">
                           <button type="button" disabled={syncBusy || !syncEmail.trim() || !syncPassword}
                             onClick={async () => {
-                              if (await runSync(() => invoke<SyncStatus>("sync_email_sign_in", { email: syncEmail.trim(), password: syncPassword, create: false }), "Signed in.")) setSyncPassword("");
+                              if (await signIn(() => invoke<SyncStatus>("sync_email_sign_in", { email: syncEmail.trim(), password: syncPassword, create: false }), "Signed in.")) setSyncPassword("");
                             }}
                             className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white hover:bg-zinc-800 disabled:opacity-50">
                             Sign in
                           </button>
                           <button type="button" disabled={syncBusy || !syncEmail.trim() || !syncPassword}
                             onClick={async () => {
-                              if (await runSync(() => invoke<SyncStatus>("sync_email_sign_in", { email: syncEmail.trim(), password: syncPassword, create: true }), "Account created.")) setSyncPassword("");
+                              if (await signIn(() => invoke<SyncStatus>("sync_email_sign_in", { email: syncEmail.trim(), password: syncPassword, create: true }), "Account created.")) setSyncPassword("");
                             }}
                             className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white hover:bg-zinc-800 disabled:opacity-50">
                             Create account
                           </button>
                           <button type="button" disabled={syncBusy}
-                            onClick={() => void runSync(() => invoke<SyncStatus>("sync_google_sign_in"))}
+                            onClick={() => void signIn(() => invoke<SyncStatus>("sync_google_sign_in"), "Signed in with Google.")}
                             className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-300 hover:bg-zinc-800 disabled:opacity-50">
                             Sign in with Google
                           </button>
@@ -1148,25 +1171,7 @@ export function SettingsModal({
                             Upload
                           </button>
                           <button type="button" disabled={syncBusy || syncPin.length < 6 || !syncStatus.signed_in}
-                            onClick={async () => {
-                              setSyncBusy(true);
-                              setSyncError(null);
-                              setSyncNotice(null);
-                              try {
-                                const url = await invoke<string | null>("sync_restore", { pin: syncPin });
-                                if (url) {
-                                  onUpdateNetwork({ customRelayUrl: url });
-                                  setSyncNotice("Keys restored. Relay address updated.");
-                                } else {
-                                  setSyncNotice("Keys restored.");
-                                }
-                                setRelayStatus(await invoke<RelaySecretsStatus>("relay_secrets_status"));
-                              } catch (error) {
-                                setSyncError(String(error));
-                              } finally {
-                                setSyncBusy(false);
-                              }
-                            }}
+                            onClick={() => void restoreKeys()}
                             className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white hover:bg-zinc-800 disabled:opacity-50">
                             Restore
                           </button>
@@ -1174,7 +1179,7 @@ export function SettingsModal({
                       </div>
                     )}
                     {syncStatus?.configured && (
-                      <p className="mt-2 text-xs text-zinc-500">Your keys are encrypted with your PIN on this PC; Firebase only stores ciphertext. Lost PIN = re-enter keys.</p>
+                      <p className="mt-2 text-xs text-zinc-500">Type your Sync PIN before signing in and your relay keys come over to this PC automatically. Keys are encrypted with the PIN on this PC; Firebase only stores ciphertext. Lost PIN = re-enter keys.</p>
                     )}
                     {syncError && <p role="alert" className="mt-2 text-xs text-red-400">{syncError}</p>}
                     {syncNotice && !syncError && <p role="status" className="mt-2 text-xs text-zinc-400">{syncNotice}</p>}
