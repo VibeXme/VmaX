@@ -1,3 +1,8 @@
+## VmaX 6.1.1
+
+- **Stays peer-to-peer:** 6.1.0 could move a working direct connection onto the relay after one slow reading on Wi-Fi, and then never switch back. Direct now wins whenever it connects.
+- **Force relay fallback:** with Force relay on and no relay account of your own, VmaX uses the regional relay instead of the slow public one.
+
 ## VmaX 6.1.0
 
 Focus: steadier long-distance play, free relays you control, and optional sign-in.
