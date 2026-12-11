@@ -18,9 +18,15 @@ const MAX_TURN_ENDPOINTS: usize = 4;
 const TURN_SEND_QUEUE: usize = 256;
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct IceServers {
-    ice_servers: Vec<IceServer>,
+#[serde(untagged)]
+enum IceServers {
+    /// Cloudflare and Turnix: `{"iceServers": [...]}`.
+    Object {
+        #[serde(rename = "iceServers")]
+        ice_servers: Vec<IceServer>,
+    },
+    /// Metered: a bare array.
+    List(Vec<IceServer>),
 }
 
 #[derive(Deserialize)]
@@ -63,8 +69,9 @@ fn udp_turn_endpoint(url: &str) -> Option<String> {
 
 impl IceServers {
     fn udp_credentials(self) -> Vec<TurnCredentials> {
+        let (Self::Object { ice_servers } | Self::List(ice_servers)) = self;
         let mut endpoints = Vec::<TurnCredentials>::new();
-        for entry in self.ice_servers {
+        for entry in ice_servers {
             let (Some(username), Some(password)) = (entry.username, entry.credential) else {
                 continue;
             };
@@ -109,19 +116,48 @@ fn cloudflare_endpoint(key_id: &str) -> Option<Url> {
     .ok()
 }
 
-async fn fetch_cloudflare_credentials(endpoint: Url, token: &str) -> Option<Vec<TurnCredentials>> {
-    let client = reqwest::Client::builder()
+fn credential_client() -> Option<reqwest::Client> {
+    reqwest::Client::builder()
         .timeout(CLOUDFLARE_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .ok()?;
-    let mut response = client
+        .ok()
+}
+
+async fn fetch_cloudflare_credentials(endpoint: Url, token: &str) -> Option<Vec<TurnCredentials>> {
+    let request = credential_client()?
         .post(endpoint)
         .bearer_auth(token)
-        .json(&json!({ "ttl": CLOUDFLARE_TTL_SECONDS }))
-        .send()
-        .await
-        .ok()?;
+        .json(&json!({ "ttl": CLOUDFLARE_TTL_SECONDS }));
+    fetch_ice_servers(request).await
+}
+
+/// Turnix (free 10 GB/month, no card): short-lived credentials from an API token.
+async fn fetch_turnix_credentials(token: &str) -> Option<Vec<TurnCredentials>> {
+    let request = credential_client()?
+        .post("https://turnix.io/api/v1/credentials/ice")
+        .bearer_auth(token)
+        .json(&json!({ "ttl": CLOUDFLARE_TTL_SECONDS }));
+    fetch_ice_servers(request).await
+}
+
+fn metered_endpoint(app: &str, api_key: &str) -> Option<Url> {
+    let app = app.trim().trim_end_matches(".metered.live");
+    if app.is_empty() || app.len() > 63 || !app.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return None;
+    }
+    let mut url = Url::parse(&format!("https://{app}.metered.live/api/v1/turn/credentials")).ok()?;
+    url.query_pairs_mut().append_pair("apiKey", api_key);
+    Some(url)
+}
+
+/// Metered (free tier, no card): credentials from the app name and API key.
+async fn fetch_metered_credentials(app: &str, api_key: &str) -> Option<Vec<TurnCredentials>> {
+    fetch_ice_servers(credential_client()?.get(metered_endpoint(app, api_key)?)).await
+}
+
+async fn fetch_ice_servers(request: reqwest::RequestBuilder) -> Option<Vec<TurnCredentials>> {
+    let mut response = request.send().await.ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -149,6 +185,10 @@ pub(crate) struct TurnRelay {
 pub(crate) struct RelayPlan {
     /// Cloudflare Realtime TURN `(key id, API token)`.
     pub cloudflare: Option<(String, String)>,
+    /// Turnix API token (free tier, no card).
+    pub turnix: Option<String>,
+    /// Metered `(app name, API key)` (free tier, no card).
+    pub metered: Option<(String, String)>,
     /// Self-hosted `vmax-relay udp` as `(host:port, shared secret)`.
     pub custom_relay: Option<(String, String)>,
     /// "Force Custom Relay": try the self-hosted relay before Cloudflare.
@@ -240,6 +280,19 @@ impl TurnRelay {
             } else {
                 tracing::debug!("Managed TURN unavailable; trying the configured fallback");
             }
+        }
+        // Free, no-card providers. They stop at their own monthly cap (HTTP 429), so no local pause.
+        if let Some(token) = plan.turnix.as_deref()
+            && let Some(credentials) = fetch_turnix_credentials(token).await
+            && let Some(relay) = Self::first_available(credentials).await
+        {
+            return Some(relay);
+        }
+        if let Some((app, key)) = plan.metered.as_ref()
+            && let Some(credentials) = fetch_metered_credentials(app, key).await
+            && let Some(relay) = Self::first_available(credentials).await
+        {
+            return Some(relay);
         }
         if !plan.prefer_custom && let Some(relay) = custom_relay().await {
             return Some(relay);
@@ -529,6 +582,28 @@ mod tests {
         },
     };
     use webrtc_util::vnet::net::Net;
+
+    #[test]
+    fn free_provider_formats_parse_to_udp_turn_endpoints() {
+        // Metered returns a bare array with single-string urls.
+        let metered: IceServers = serde_json::from_value(json!([
+            {"urls": "stun:standard.relay.metered.ca:80"},
+            {"urls": "turn:standard.relay.metered.ca:80", "username": "u", "credential": "p"},
+            {"urls": "turn:standard.relay.metered.ca:443?transport=tcp", "username": "u", "credential": "p"}
+        ])).unwrap();
+        let endpoints = metered.udp_credentials();
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0].server, "standard.relay.metered.ca:80");
+        // Turnix uses the iceServers object with url arrays.
+        let turnix: IceServers = serde_json::from_value(json!({"iceServers": [
+            {"urls": ["stun:stun.turnix.io:3478"]},
+            {"username": "id", "credential": "c", "urls": ["turn:us-west.turnix.io:3478?transport=udp", "turns:us-west.turnix.io:443?transport=tcp"]}
+        ], "expiresAt": "2026-10-30T13:00:00.000Z"})).unwrap();
+        assert_eq!(turnix.udp_credentials()[0].server, "us-west.turnix.io:3478");
+        // App names cannot redirect the request elsewhere.
+        assert!(metered_endpoint("myapp", "k").unwrap().as_str().starts_with("https://myapp.metered.live/"));
+        assert!(metered_endpoint("evil.com/x", "k").is_none());
+    }
 
     #[test]
     fn cloudflare_credentials_use_only_supported_udp_addresses() {

@@ -94,6 +94,12 @@ pub struct SyncedSettings {
     pub cloudflare_api_token: Option<String>,
     pub custom_relay_url: Option<String>,
     pub custom_relay_secret: Option<String>,
+    #[serde(default)]
+    pub turnix_api_token: Option<String>,
+    #[serde(default)]
+    pub metered_app: Option<String>,
+    #[serde(default)]
+    pub metered_api_key: Option<String>,
 }
 
 // ---------------------------------------------------------------- config ---
@@ -354,6 +360,9 @@ pub async fn upload(config: &FirebaseConfig, pin: &str, custom_relay_url: Option
         cloudflare_api_token: store::get(store::CLOUDFLARE_API_TOKEN),
         custom_relay_url: custom_relay_url.filter(|url| !url.trim().is_empty()),
         custom_relay_secret: store::get(store::CUSTOM_RELAY_SECRET),
+        turnix_api_token: store::get(store::TURNIX_API_TOKEN),
+        metered_app: store::get(store::METERED_APP),
+        metered_api_key: store::get(store::METERED_API_KEY),
     };
     let (token, uid) = id_token(config).await?;
     let plain = serde_json::to_vec(&settings).map_err(|e| e.to_string())?;
@@ -405,8 +414,12 @@ pub async fn restore(config: &FirebaseConfig, pin: &str) -> Result<SyncedSetting
         (store::CLOUDFLARE_KEY_ID, settings.cloudflare_key_id.as_deref().unwrap_or("")),
         (store::CLOUDFLARE_API_TOKEN, settings.cloudflare_api_token.as_deref().unwrap_or("")),
         (store::CUSTOM_RELAY_SECRET, settings.custom_relay_secret.as_deref().unwrap_or("")),
+        (store::TURNIX_API_TOKEN, settings.turnix_api_token.as_deref().unwrap_or("")),
+        (store::METERED_APP, settings.metered_app.as_deref().unwrap_or("")),
+        (store::METERED_API_KEY, settings.metered_api_key.as_deref().unwrap_or("")),
     ])?;
-    Ok(SyncedSettings { cloudflare_api_token: None, custom_relay_secret: None, ..settings })
+    // Only the relay URL goes back to the webview; keys stay in the secret store.
+    Ok(SyncedSettings { custom_relay_url: settings.custom_relay_url, ..Default::default() })
 }
 
 #[cfg(test)]

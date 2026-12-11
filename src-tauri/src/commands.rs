@@ -719,6 +719,8 @@ fn host_relay_plan(params: &StartSessionParams) -> crate::turn_relay::RelayPlan 
     let url = params.custom_relay_url.trim();
     crate::turn_relay::RelayPlan {
         cloudflare: store::get(store::CLOUDFLARE_KEY_ID).zip(store::get(store::CLOUDFLARE_API_TOKEN)),
+        turnix: store::get(store::TURNIX_API_TOKEN),
+        metered: store::get(store::METERED_APP).zip(store::get(store::METERED_API_KEY)),
         custom_relay: (!url.is_empty())
             .then(|| store::get(store::CUSTOM_RELAY_SECRET).map(|secret| (url.to_owned(), secret)))
             .flatten(),
@@ -732,6 +734,8 @@ pub struct RelaySecretsStatus {
     cloudflare_key_id: bool,
     cloudflare_api_token: bool,
     custom_relay_secret: bool,
+    turnix_api_token: bool,
+    metered_api_key: bool,
     usage: crate::relay_usage::UsageStatus,
 }
 
@@ -786,6 +790,8 @@ pub fn relay_secrets_status() -> RelaySecretsStatus {
         cloudflare_key_id: store::has(store::CLOUDFLARE_KEY_ID),
         cloudflare_api_token: store::has(store::CLOUDFLARE_API_TOKEN),
         custom_relay_secret: store::has(store::CUSTOM_RELAY_SECRET),
+        turnix_api_token: store::has(store::TURNIX_API_TOKEN),
+        metered_api_key: store::has(store::METERED_APP) && store::has(store::METERED_API_KEY),
         usage: crate::relay_usage::status(),
     }
 }
@@ -796,6 +802,9 @@ pub fn save_relay_secrets(
     cloudflare_key_id: Option<String>,
     cloudflare_api_token: Option<String>,
     custom_relay_secret: Option<String>,
+    turnix_api_token: Option<String>,
+    metered_app: Option<String>,
+    metered_api_key: Option<String>,
 ) -> Result<RelaySecretsStatus, String> {
     use crate::secret_store as store;
     if let Some(secret) = custom_relay_secret.as_deref()
@@ -809,6 +818,9 @@ pub fn save_relay_secrets(
         (store::CLOUDFLARE_KEY_ID, &cloudflare_key_id),
         (store::CLOUDFLARE_API_TOKEN, &cloudflare_api_token),
         (store::CUSTOM_RELAY_SECRET, &custom_relay_secret),
+        (store::TURNIX_API_TOKEN, &turnix_api_token),
+        (store::METERED_APP, &metered_app),
+        (store::METERED_API_KEY, &metered_api_key),
     ] {
         if let Some(value) = value {
             entries.push((name, value.trim()));

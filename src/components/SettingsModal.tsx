@@ -40,6 +40,8 @@ interface RelaySecretsStatus {
   cloudflare_key_id: boolean;
   cloudflare_api_token: boolean;
   custom_relay_secret: boolean;
+  turnix_api_token: boolean;
+  metered_api_key: boolean;
   usage: { month: string; bytes: number; warn: boolean; over_pause_limit: boolean };
 }
 
@@ -356,6 +358,9 @@ export function SettingsModal({
   const [relayKeyId, setRelayKeyId] = useState("");
   const [relayApiToken, setRelayApiToken] = useState("");
   const [relayCustomSecret, setRelayCustomSecret] = useState("");
+  const [relayTurnix, setRelayTurnix] = useState("");
+  const [relayMeteredApp, setRelayMeteredApp] = useState("");
+  const [relayMeteredKey, setRelayMeteredKey] = useState("");
   const [relayBusy, setRelayBusy] = useState(false);
   const [relayError, setRelayError] = useState<string | null>(null);
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
@@ -371,7 +376,10 @@ export function SettingsModal({
     void invoke<SyncStatus>("sync_status").then(setSyncStatus).catch(() => setSyncStatus(null));
   }, [open, activeTab]);
   // Only non-null fields change; "" deletes. Secret values never come back to the UI.
-  async function saveRelay(args: { cloudflareKeyId?: string | null; cloudflareApiToken?: string | null; customRelaySecret?: string | null }) {
+  async function saveRelay(args: {
+    cloudflareKeyId?: string | null; cloudflareApiToken?: string | null; customRelaySecret?: string | null;
+    turnixApiToken?: string | null; meteredApp?: string | null; meteredApiKey?: string | null;
+  }) {
     setRelayBusy(true);
     setRelayError(null);
     try {
@@ -916,14 +924,81 @@ export function SettingsModal({
 
                 <div className="space-y-3.5">
                   <section className="vmax-preset-panel" aria-label="Host relay">
-                    <p className="text-sm font-semibold text-white">Host relay (free, your own keys)</p>
+                    <p className="text-sm font-semibold text-white">Host relay (your own free accounts)</p>
                     <p className="text-xs text-zinc-500">
                       Direct P2P is always tried first. A relay is used only when direct fails, or always when Force relay is on in Host options. Guests need no setup.
                     </p>
                   </section>
 
+                  <section className="vmax-preset-panel" aria-label="Free relays, no card">
+                    <p className="text-sm font-semibold text-white">Free relays (no card needed)</p>
+                    <p className="text-xs text-zinc-500">Add one or more. VmaX tries them in order and uses the first that answers.</p>
+
+                    <p className="mt-3 text-xs font-semibold text-zinc-300">1. ExpressTURN: 1,000 GB/month free</p>
+                    <ol className="mt-1 list-decimal space-y-1 pl-5 text-xs text-zinc-400">
+                      <li>Sign up for the free plan.{" "}
+                        <button type="button" onClick={() => void openUrl("https://expressturn.com/").catch(() => {})} className="text-[var(--vmax-accent)] underline underline-offset-2 hover:opacity-80">Open ExpressTURN</button>
+                      </li>
+                      <li>From its dashboard, copy the server address, username and password into these three boxes. They save as you type.</li>
+                    </ol>
+                    <div className="mt-2 grid gap-2 sm:grid-cols-3">
+                      <input className="min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-sm text-white" aria-label="TURN server" placeholder="server.expressturn.com:3478" autoCapitalize="none" spellCheck={false}
+                        value={config.network.turnServer ?? ""} onChange={(event) => onUpdateNetwork({ turnServer: event.target.value })} />
+                      <input className="min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-sm text-white" aria-label="TURN username" placeholder="Username" autoCapitalize="none" spellCheck={false} autoComplete="off"
+                        value={config.network.turnUsername ?? ""} onChange={(event) => onUpdateNetwork({ turnUsername: event.target.value })} />
+                      <input className="min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-sm text-white" aria-label="TURN password" type="password" placeholder="Password" autoComplete="off"
+                        value={config.network.turnPassword ?? ""} onChange={(event) => onUpdateNetwork({ turnPassword: event.target.value })} />
+                    </div>
+
+                    <p className="mt-4 text-xs font-semibold text-zinc-300">2. Turnix: 10 GB/month free</p>
+                    <ol className="mt-1 list-decimal space-y-1 pl-5 text-xs text-zinc-400">
+                      <li>Sign up for the free plan and create an API token.{" "}
+                        <button type="button" onClick={() => void openUrl("https://turnix.io/").catch(() => {})} className="text-[var(--vmax-accent)] underline underline-offset-2 hover:opacity-80">Open Turnix</button>
+                      </li>
+                      <li>Paste the token and press Save.</li>
+                    </ol>
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                      <input className="min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-sm text-white" aria-label="Turnix API token" type="password" autoComplete="off" spellCheck={false}
+                        placeholder={relayStatus?.turnix_api_token ? "Saved" : "API token"}
+                        value={relayTurnix} onChange={(event) => setRelayTurnix(event.target.value)} />
+                      <button type="button" disabled={relayBusy || !relayTurnix.trim()} className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white hover:bg-zinc-800 disabled:opacity-50"
+                        onClick={async () => { if (await saveRelay({ turnixApiToken: relayTurnix.trim() })) setRelayTurnix(""); }}>Save</button>
+                      {relayStatus?.turnix_api_token && (
+                        <button type="button" disabled={relayBusy} className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+                          onClick={() => void saveRelay({ turnixApiToken: "" })}>Remove</button>
+                      )}
+                    </div>
+
+                    <p className="mt-4 text-xs font-semibold text-zinc-300">3. Metered: small free tier</p>
+                    <ol className="mt-1 list-decimal space-y-1 pl-5 text-xs text-zinc-400">
+                      <li>Sign up for free and create a TURN app.{" "}
+                        <button type="button" onClick={() => void openUrl("https://dashboard.metered.ca/signup").catch(() => {})} className="text-[var(--vmax-accent)] underline underline-offset-2 hover:opacity-80">Open Metered</button>
+                      </li>
+                      <li>Paste the app name (the part before .metered.live) and the API key, then press Save.</li>
+                    </ol>
+                    <div className="mt-2 grid gap-2 sm:grid-cols-[1fr_1fr_auto_auto]">
+                      <input className="min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-sm text-white" aria-label="Metered app name" placeholder={relayStatus?.metered_api_key ? "Saved" : "App name"} autoCapitalize="none" spellCheck={false}
+                        value={relayMeteredApp} onChange={(event) => setRelayMeteredApp(event.target.value)} />
+                      <input className="min-w-0 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-sm text-white" aria-label="Metered API key" type="password" autoComplete="off" spellCheck={false}
+                        placeholder={relayStatus?.metered_api_key ? "Saved" : "API key"}
+                        value={relayMeteredKey} onChange={(event) => setRelayMeteredKey(event.target.value)} />
+                      <button type="button" disabled={relayBusy || !relayMeteredApp.trim() || !relayMeteredKey.trim()} className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white hover:bg-zinc-800 disabled:opacity-50"
+                        onClick={async () => {
+                          if (await saveRelay({ meteredApp: relayMeteredApp.trim(), meteredApiKey: relayMeteredKey.trim() })) {
+                            setRelayMeteredApp("");
+                            setRelayMeteredKey("");
+                          }
+                        }}>Save</button>
+                      {relayStatus?.metered_api_key && (
+                        <button type="button" disabled={relayBusy} className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+                          onClick={() => void saveRelay({ meteredApp: "", meteredApiKey: "" })}>Remove</button>
+                      )}
+                    </div>
+                  </section>
+
                   <section className="vmax-preset-panel" aria-label="Cloudflare Realtime TURN">
                     <p className="text-sm font-semibold text-white">Cloudflare Realtime TURN</p>
+                    <p className="text-xs text-amber-400/90">Optional. Cloudflare asks for a card on file before it turns TURN on, even though the first 1,000 GB each month are free.</p>
                     <ol className="mt-2 list-decimal space-y-1 pl-5 text-xs text-zinc-400">
                       <li>
                         Open the Cloudflare dashboard, go to Realtime, then TURN Server, and create a TURN key (free up to 1,000 GB per month).{" "}
