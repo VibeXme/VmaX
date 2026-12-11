@@ -100,6 +100,13 @@ pub struct SyncedSettings {
     pub metered_app: Option<String>,
     #[serde(default)]
     pub metered_api_key: Option<String>,
+    /// Free TURN login (e.g. ExpressTURN) from Settings → Relay.
+    #[serde(default)]
+    pub turn_server: Option<String>,
+    #[serde(default)]
+    pub turn_username: Option<String>,
+    #[serde(default)]
+    pub turn_password: Option<String>,
 }
 
 // ---------------------------------------------------------------- config ---
@@ -358,7 +365,8 @@ pub fn status(config: Option<&FirebaseConfig>) -> SyncStatus {
 // ----------------------------------------------------------- sync actions ---
 
 /// Encrypts the local relay keys with `pin` and writes them to `/users/{uid}`.
-pub async fn upload(config: &FirebaseConfig, pin: &str, custom_relay_url: Option<String>) -> Result<(), String> {
+pub async fn upload(config: &FirebaseConfig, pin: &str, custom_relay_url: Option<String>, turn: [Option<String>; 3]) -> Result<(), String> {
+    let [turn_server, turn_username, turn_password] = turn.map(|value| value.filter(|v| !v.trim().is_empty()));
     let settings = SyncedSettings {
         cloudflare_key_id: store::get(store::CLOUDFLARE_KEY_ID),
         cloudflare_api_token: store::get(store::CLOUDFLARE_API_TOKEN),
@@ -367,6 +375,9 @@ pub async fn upload(config: &FirebaseConfig, pin: &str, custom_relay_url: Option
         turnix_api_token: store::get(store::TURNIX_API_TOKEN),
         metered_app: store::get(store::METERED_APP),
         metered_api_key: store::get(store::METERED_API_KEY),
+        turn_server,
+        turn_username,
+        turn_password,
     };
     let (token, uid) = id_token(config).await?;
     let plain = serde_json::to_vec(&settings).map_err(|e| e.to_string())?;
@@ -501,6 +512,71 @@ pub async fn list_devices(config: &FirebaseConfig) -> Result<Vec<AccountDevice>,
     Ok(devices_from_document(&doc))
 }
 
+/// App settings (no secrets) and when they last changed, under `/users/{uid}`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AccountSettings {
+    pub settings: String,
+    pub updated: i64,
+}
+
+pub fn settings_document(settings: &AccountSettings) -> Value {
+    json!({ "fields": {
+        "settings": { "stringValue": settings.settings },
+        "settings_updated": { "integerValue": settings.updated.to_string() },
+    }})
+}
+
+pub fn settings_from_document(doc: &Value) -> Option<AccountSettings> {
+    Some(AccountSettings {
+        settings: doc.pointer("/fields/settings/stringValue")?.as_str()?.to_owned(),
+        updated: doc
+            .pointer("/fields/settings_updated/integerValue")
+            .and_then(Value::as_str)
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0),
+    })
+}
+
+/// Saves the app settings; only the settings fields change.
+pub async fn save_settings(config: &FirebaseConfig, settings: &AccountSettings) -> Result<(), String> {
+    if settings.settings.len() > 200_000 {
+        return Err("Settings are too large to sync.".into());
+    }
+    let (token, uid) = id_token(config).await?;
+    let response = http()
+        .patch(masked(&config.doc_url(&uid), &["settings", "settings_updated"]))
+        .bearer_auth(token)
+        .json(&settings_document(settings))
+        .send()
+        .await
+        .map_err(|e| format!("No connection to Firebase: {e}"))?;
+    if response.status().is_success() {
+        Ok(())
+    } else {
+        Err(firebase_error(&response.json().await.unwrap_or_default()))
+    }
+}
+
+/// The account's saved app settings, if any.
+pub async fn load_settings(config: &FirebaseConfig) -> Result<Option<AccountSettings>, String> {
+    let (token, uid) = id_token(config).await?;
+    let response = http()
+        .get(config.doc_url(&uid))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| format!("No connection to Firebase: {e}"))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let ok = response.status().is_success();
+    let doc: Value = response.json().await.map_err(|e| e.to_string())?;
+    if !ok {
+        return Err(firebase_error(&doc));
+    }
+    Ok(settings_from_document(&doc))
+}
+
 /// Reads `/users/{uid}`, decrypts with `pin` and saves the keys locally.
 pub async fn restore(config: &FirebaseConfig, pin: &str) -> Result<SyncedSettings, String> {
     let (token, uid) = id_token(config).await?;
@@ -532,8 +608,14 @@ pub async fn restore(config: &FirebaseConfig, pin: &str) -> Result<SyncedSetting
         (store::METERED_APP, settings.metered_app.as_deref().unwrap_or("")),
         (store::METERED_API_KEY, settings.metered_api_key.as_deref().unwrap_or("")),
     ])?;
-    // Only the relay URL goes back to the webview; keys stay in the secret store.
-    Ok(SyncedSettings { custom_relay_url: settings.custom_relay_url, ..Default::default() })
+    // Only what the webview edits goes back (relay URL, TURN login); API keys stay in the secret store.
+    Ok(SyncedSettings {
+        custom_relay_url: settings.custom_relay_url,
+        turn_server: settings.turn_server,
+        turn_username: settings.turn_username,
+        turn_password: settings.turn_password,
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]
@@ -598,6 +680,13 @@ mod tests {
         assert!(!device_id_ok("short") && !device_id_ok("has.dot.inside") && device_id_ok("abc12345XYZ"));
         let url = masked("https://x.test/users/u", &["relay_secrets", "devices.d_abc12345XYZ"]);
         assert_eq!(url, "https://x.test/users/u?updateMask.fieldPaths=relay_secrets&updateMask.fieldPaths=devices.d_abc12345XYZ");
+    }
+
+    #[test]
+    fn settings_round_trip() {
+        let settings = AccountSettings { settings: "{\"video\":{}}".into(), updated: 7 };
+        assert_eq!(settings_from_document(&settings_document(&settings)), Some(settings));
+        assert_eq!(settings_from_document(&json!({ "fields": {} })), None);
     }
 
     #[test]

@@ -772,14 +772,22 @@ pub fn sync_sign_out() -> Result<(), String> {
 
 /// Encrypts the relay keys with the Sync PIN and uploads only the ciphertext.
 #[tauri::command]
-pub async fn sync_upload(app: AppHandle, pin: String, custom_relay_url: Option<String>) -> Result<(), String> {
-    crate::cloud_sync::upload(&sync_config(&app)?, &pin, custom_relay_url).await
+pub async fn sync_upload(
+    app: AppHandle,
+    pin: String,
+    custom_relay_url: Option<String>,
+    turn_server: Option<String>,
+    turn_username: Option<String>,
+    turn_password: Option<String>,
+) -> Result<(), String> {
+    crate::cloud_sync::upload(&sync_config(&app)?, &pin, custom_relay_url, [turn_server, turn_username, turn_password]).await
 }
 
-/// Downloads and decrypts the relay keys into the local secret store. Returns only the relay URL.
+/// Downloads and decrypts the relay keys into the local secret store. Returns only
+/// what the webview edits itself: the relay URL and the TURN login.
 #[tauri::command]
-pub async fn sync_restore(app: AppHandle, pin: String) -> Result<Option<String>, String> {
-    Ok(crate::cloud_sync::restore(&sync_config(&app)?, &pin).await?.custom_relay_url)
+pub async fn sync_restore(app: AppHandle, pin: String) -> Result<crate::cloud_sync::SyncedSettings, String> {
+    crate::cloud_sync::restore(&sync_config(&app)?, &pin).await
 }
 
 /// Shows this device in the account's device list, with its live invite while hosting.
@@ -799,6 +807,18 @@ pub async fn account_publish_device(app: AppHandle, device_id: String, invite: O
             .unwrap_or(0),
     };
     crate::cloud_sync::publish_device(&sync_config(&app)?, &device).await
+}
+
+/// Saves the app settings (the webview strips secrets first) to the account.
+#[tauri::command]
+pub async fn account_save_settings(app: AppHandle, settings: String, updated: i64) -> Result<(), String> {
+    crate::cloud_sync::save_settings(&sync_config(&app)?, &crate::cloud_sync::AccountSettings { settings, updated }).await
+}
+
+/// The account's saved app settings, if any.
+#[tauri::command]
+pub async fn account_load_settings(app: AppHandle) -> Result<Option<crate::cloud_sync::AccountSettings>, String> {
+    crate::cloud_sync::load_settings(&sync_config(&app)?).await
 }
 
 /// Devices signed in to the same account.

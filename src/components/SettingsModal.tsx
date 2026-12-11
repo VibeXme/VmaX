@@ -415,8 +415,12 @@ export function SettingsModal({
     setSyncBusy(true);
     setSyncError(null);
     try {
-      const url = await invoke<string | null>("sync_restore", { pin: syncPin });
-      if (url) onUpdateNetwork({ customRelayUrl: url });
+      const restored = await invoke<{ custom_relay_url: string | null; turn_server: string | null; turn_username: string | null; turn_password: string | null }>("sync_restore", { pin: syncPin });
+      const url = restored.custom_relay_url;
+      onUpdateNetwork({
+        ...(url ? { customRelayUrl: url } : {}),
+        ...(restored.turn_server ? { turnServer: restored.turn_server, turnUsername: restored.turn_username ?? "", turnPassword: restored.turn_password ?? "" } : {}),
+      });
       setSyncNotice(afterSignIn ? "Signed in. Your relay keys are ready on this PC." : url ? "Keys restored. Relay address updated." : "Keys restored.");
       setRelayStatus(await invoke<RelaySecretsStatus>("relay_secrets_status"));
     } catch (error) {
@@ -1167,7 +1171,8 @@ export function SettingsModal({
                           value={syncPin} onChange={(event) => setSyncPin(event.target.value)} />
                         <div className="flex flex-wrap items-center gap-3">
                           <button type="button" disabled={syncBusy || syncPin.length < 6 || !syncStatus.signed_in}
-                            onClick={() => void runSync(() => invoke<void>("sync_upload", { pin: syncPin, customRelayUrl: config.network.customRelayUrl.trim() || null }), "Keys uploaded.")}
+                            onClick={() => void runSync(() => invoke<void>("sync_upload", { pin: syncPin, customRelayUrl: config.network.customRelayUrl.trim() || null,
+                              turnServer: config.network.turnServer || null, turnUsername: config.network.turnUsername || null, turnPassword: config.network.turnPassword || null }), "Keys uploaded.")}
                             className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white hover:bg-zinc-800 disabled:opacity-50">
                             Upload
                           </button>

@@ -27,7 +27,7 @@ import { QrScanner } from "./components/QrScanner";
 import { StreamViewer } from "./components/StreamViewer";
 import { TitleBar } from "./components/TitleBar";
 import { FirstRun } from "./components/FirstRun";
-import { MAX_STREAM_BITRATE_MBPS, STREAM_FRAMERATES, useVmaXConfig } from "./config/defaults";
+import { MAX_STREAM_BITRATE_MBPS, STREAM_FRAMERATES, parseConfig, useVmaXConfig } from "./config/defaults";
 import type {
   DiscoveredHost,
   HardwareTelemetry,
@@ -38,6 +38,7 @@ import type {
   SavedConnections,
   SavedConnectionUpdate,
   SavedDevice,
+  VmaXConfig,
 } from "./types";
 
 const EMPTY_TELEMETRY: NetworkTelemetry = {
@@ -101,6 +102,11 @@ function deviceReady(device: AccountDevice): boolean {
   return !!device.invite && Date.now() / 1000 - device.updated < DEVICE_STALE_SECONDS;
 }
 
+/** Settings as stored in the account. The TURN login is left out: it syncs encrypted with the Sync PIN. */
+function cloudSettingsJson(config: VmaXConfig): string {
+  return JSON.stringify({ ...config, network: { ...config.network, turnServer: "", turnUsername: "", turnPassword: "" } });
+}
+
 function storedFlag(key: string): boolean {
   try { return localStorage.getItem(key) === "1"; } catch { return false; }
 }
@@ -147,6 +153,7 @@ export function App() {
     updateNetwork,
     updateCustomization,
     resetConfig,
+    replaceConfig,
     applyAutomaticConfig,
     applyLongDistanceConfig,
   } = useVmaXConfig();
@@ -863,6 +870,47 @@ export function App() {
     const timer = window.setInterval(() => void refreshAccountDevices(), 30_000);
     return () => window.clearInterval(timer);
   }, [signedIn, page, view]);
+
+  // Account settings: on sign-in take the account's copy if it is newer, then upload every change.
+  const settingsSynced = useRef<string | null>(null);
+  const [settingsReady, setSettingsReady] = useState(false);
+  const configRef = useRef(config);
+  configRef.current = config;
+  useEffect(() => {
+    setSettingsReady(false);
+    settingsSynced.current = null;
+    if (!signedIn) return;
+    let cancelled = false;
+    void invoke<{ settings: string; updated: number } | null>("account_load_settings").then((cloud) => {
+      if (cancelled) return;
+      const localUpdated = Number(localStorage.getItem("vmax.settingsUpdated") ?? 0);
+      if (cloud && cloud.updated > localUpdated) {
+        const local = configRef.current.network;
+        const next = parseConfig(cloud.settings);
+        const merged = { ...next, network: { ...next.network, turnServer: local.turnServer, turnUsername: local.turnUsername, turnPassword: local.turnPassword } };
+        settingsSynced.current = cloudSettingsJson(merged);
+        localStorage.setItem("vmax.settingsUpdated", String(cloud.updated));
+        replaceConfig(merged);
+      } else {
+        settingsSynced.current = "";
+      }
+      setSettingsReady(true);
+    }).catch(() => { /* Offline: keep local settings and retry on the next sign-in. */ });
+    return () => { cancelled = true; };
+  }, [signedIn, replaceConfig]);
+  useEffect(() => {
+    if (!signedIn || !settingsReady || settingsSynced.current === null) return;
+    const json = cloudSettingsJson(config);
+    if (json === settingsSynced.current) return;
+    const timer = window.setTimeout(() => {
+      const updated = Math.floor(Date.now() / 1000);
+      void invoke("account_save_settings", { settings: json, updated }).then(() => {
+        settingsSynced.current = json;
+        try { localStorage.setItem("vmax.settingsUpdated", String(updated)); } catch { /* Next change retries. */ }
+      }).catch(() => {});
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [signedIn, settingsReady, config]);
 
   function setAlwaysOn(on: boolean) {
     setAlwaysAvailable(on);

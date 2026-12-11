@@ -1,7 +1,8 @@
 ## VmaX 6.2.0
 
-- **Sign in on first launch (optional):** choose Google sign-in or skip. VmaX works fully without an account.
+- **Sign in on first launch (optional):** create an account with email (or Google, where available) or skip. VmaX works fully without an account.
 - **My devices:** PCs signed in with the same Google account show up on the Connect page. Press Connect: no link, QR code or approval needed. Friends on other accounts still join with your invite link or QR code.
+- **Settings saved online:** when you're signed in, your VmaX settings follow you to every device. Your free TURN login syncs too, encrypted with your Sync PIN.
 - **Always available:** a hosting PC starts hosting when VmaX opens and again after every session, so your devices connect instantly.
 - **Stats overlay:** the stats bar no longer sits in a large black box while streaming on Windows.
 

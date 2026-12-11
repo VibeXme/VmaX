@@ -275,8 +275,18 @@ function migrateToGamingBaseline(config: VmaXConfig): VmaXConfig {
 }
 
 function loadSavedConfig(): VmaXConfig {
+  let raw: string | null = null;
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    raw = window.localStorage.getItem(STORAGE_KEY);
+  } catch {
+    // Restricted WebViews: fall back to defaults.
+  }
+  return parseConfig(raw);
+}
+
+/** Settings JSON (local or from the account) checked field by field; bad values become defaults. */
+export function parseConfig(raw: string | null): VmaXConfig {
+  try {
     if (!raw) {
       return DEFAULT_VMAX_CONFIG;
     }
@@ -430,6 +440,9 @@ export function useVmaXConfig() {
     }));
   }, []);
 
+  /** Replaces the whole configuration, e.g. with the copy saved in the account. */
+  const replaceConfig = useCallback((next: VmaXConfig) => setConfig(next), []);
+
   const resetConfig = useCallback(() => {
     setConfig((prev) => ({
       ...DEFAULT_VMAX_CONFIG,
@@ -516,6 +529,7 @@ export function useVmaXConfig() {
     updateNetwork,
     updateCustomization,
     resetConfig,
+    replaceConfig,
     applyAutomaticConfig,
     applyLongDistanceConfig,
   };
