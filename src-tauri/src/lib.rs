@@ -567,6 +567,8 @@ pub fn run() {
             commands::sync_sign_out,
             commands::sync_upload,
             commands::sync_restore,
+            commands::account_publish_device,
+            commands::account_devices,
             presence::identity_summary,
             presence::take_deep_link,
             presence::cloud_project_url,

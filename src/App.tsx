@@ -26,6 +26,7 @@ import { SavedConnectionsPanel } from "./components/SavedConnectionsPanel";
 import { QrScanner } from "./components/QrScanner";
 import { StreamViewer } from "./components/StreamViewer";
 import { TitleBar } from "./components/TitleBar";
+import { FirstRun } from "./components/FirstRun";
 import { MAX_STREAM_BITRATE_MBPS, STREAM_FRAMERATES, useVmaXConfig } from "./config/defaults";
 import type {
   DiscoveredHost,
@@ -88,6 +89,37 @@ function savedSignalingUrl(): string {
     return localStorage.getItem(SIGNALING_STORAGE_KEY) || DEFAULT_SIGNALING_URL;
   } catch {
     return DEFAULT_SIGNALING_URL;
+  }
+}
+
+interface AccountDevice { id: string; name: string; platform: string; invite: string | null; updated: number }
+
+/** A hosting device refreshes its entry every 5 minutes; older ones are treated as offline. */
+const DEVICE_STALE_SECONDS = 15 * 60;
+
+function deviceReady(device: AccountDevice): boolean {
+  return !!device.invite && Date.now() / 1000 - device.updated < DEVICE_STALE_SECONDS;
+}
+
+function storedFlag(key: string): boolean {
+  try { return localStorage.getItem(key) === "1"; } catch { return false; }
+}
+
+function storeFlag(key: string, on: boolean) {
+  try { localStorage.setItem(key, on ? "1" : "0"); } catch { /* Keeps working for this session. */ }
+}
+
+/** Stable random id for this install; names this device in the account's device list. */
+function deviceId(): string {
+  try {
+    const existing = localStorage.getItem("vmax.deviceId");
+    if (existing && /^[A-Za-z0-9]{8,40}$/.test(existing)) return existing;
+    const bytes = crypto.getRandomValues(new Uint8Array(12));
+    const id = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    localStorage.setItem("vmax.deviceId", id);
+    return id;
+  } catch {
+    return "unsaveddevice";
   }
 }
 
@@ -206,6 +238,15 @@ export function App() {
   const [uiError, setUiError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState<SavedConnections>(EMPTY_SAVED);
+  const [account, setAccount] = useState<{ configured: boolean; signed_in: boolean } | null>(null);
+  const [showFirstRun, setShowFirstRun] = useState(false);
+  const [alwaysAvailable, setAlwaysAvailable] = useState(() => storedFlag("vmax.alwaysAvailable"));
+  // Pressing Stop pauses always-available hosting until VmaX restarts or it is switched on again.
+  const [alwaysPaused, setAlwaysPaused] = useState(false);
+  const [accountDevices, setAccountDevices] = useState<AccountDevice[]>([]);
+  const [accountDevicesError, setAccountDevicesError] = useState<string | null>(null);
+  const thisDevice = useRef(deviceId());
+  const alwaysAttempts = useRef(0);
   const [lastFriend, setLastFriend] = useState<string | null>(null);
   const [lastJoin, setLastJoin] = useState<{ fingerprint: string } | { code: string; endpoint: string } | null>(null);
   const pendingJoin = useRef<typeof lastJoin>(null);
@@ -759,6 +800,76 @@ export function App() {
     }
   }
 
+  async function refreshAccount() {
+    if (!hasTauriRuntime()) return;
+    try {
+      const status = await invoke<{ configured: boolean; signed_in: boolean }>("sync_status");
+      setAccount(status);
+      return status;
+    } catch {
+      setAccount(null);
+    }
+  }
+
+  // First launch: offer Google sign-in, or skip. Shown once.
+  useEffect(() => {
+    void refreshAccount().then((status) => {
+      if (status?.configured && !status.signed_in && !storedFlag("vmax.firstRunDone")) setShowFirstRun(true);
+    });
+  }, []);
+  // Settings can sign in or out; pick that up when it closes.
+  useEffect(() => { if (!settingsOpen) void refreshAccount(); }, [settingsOpen]);
+
+  const signedIn = !!account?.signed_in;
+  const hostInvite = telemetry.role === "host" ? telemetry.invite_uri : null;
+
+  // A hosting PC shares its live invite with the account's other devices (null when it stops).
+  useEffect(() => {
+    if (!signedIn || !canHost) return;
+    const publish = () => void invoke("account_publish_device", { deviceId: thisDevice.current, invite: hostInvite }).catch(() => {});
+    const timer = window.setTimeout(publish, 500);
+    // Heartbeat: other devices treat an entry older than DEVICE_STALE_SECONDS as offline.
+    const heartbeat = hostInvite ? window.setInterval(publish, 5 * 60_000) : undefined;
+    return () => { window.clearTimeout(timer); window.clearInterval(heartbeat); };
+  }, [signedIn, canHost, hostInvite]);
+  useEffect(() => { if (hostInvite) alwaysAttempts.current = 0; }, [hostInvite]);
+
+  // Always available: host whenever VmaX is idle, so other devices connect instantly.
+  useEffect(() => {
+    if (!canHost || !alwaysAvailable || alwaysPaused || !hasTauriRuntime() || busy || isSessionActive
+      || view !== "lobby" || settingsOpen || qrOpen || showFirstRun || saved.autoHostEndpoint) return;
+    // Back off when hosting keeps failing; a working host resets the count.
+    const delay = Math.min(60_000, 1500 * 2 ** Math.min(alwaysAttempts.current, 6));
+    const timer = window.setTimeout(() => {
+      alwaysAttempts.current += 1;
+      void handleStartHost(undefined, true);
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [canHost, alwaysAvailable, alwaysPaused, busy, isSessionActive, view, settingsOpen, qrOpen, showFirstRun, saved.autoHostEndpoint]);
+
+  async function refreshAccountDevices() {
+    if (!signedIn) return;
+    try {
+      const devices = await invoke<AccountDevice[]>("account_devices");
+      setAccountDevices(devices.filter((device) => device.id !== thisDevice.current));
+      setAccountDevicesError(null);
+    } catch (error) {
+      setAccountDevicesError(String(error));
+    }
+  }
+  useEffect(() => {
+    if (!signedIn || page !== "home" || view !== "lobby") return;
+    void refreshAccountDevices();
+    const timer = window.setInterval(() => void refreshAccountDevices(), 30_000);
+    return () => window.clearInterval(timer);
+  }, [signedIn, page, view]);
+
+  function setAlwaysOn(on: boolean) {
+    setAlwaysAvailable(on);
+    setAlwaysPaused(false);
+    storeFlag("vmax.alwaysAvailable", on);
+  }
+
   async function updateSavedConnections(update: SavedConnectionUpdate) {
     const next = await invoke<SavedConnections>("update_saved_connections", { update });
     setSaved(next);
@@ -872,6 +983,14 @@ export function App() {
 
   return (
     <>
+      {showFirstRun && (
+        <FirstRun canHost={canHost} onDone={(nowSignedIn, keepAvailable) => {
+          storeFlag("vmax.firstRunDone", true);
+          setShowFirstRun(false);
+          if (keepAvailable) setAlwaysOn(true);
+          if (nowSignedIn) void refreshAccount();
+        }} />
+      )}
       <div role="log" aria-label="Player activity" className="pointer-events-none fixed inset-x-4 top-14 z-[80] flex flex-col items-end gap-2">
         {playerNotices.map(({ id, text }) => (
           <div key={id} className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 shadow-lg">
@@ -964,7 +1083,7 @@ export function App() {
             }}
             switchingToApprovedHosting={!!saved.autoHostEndpoint && !telemetry.saved_session && !autoSuspended}
             onOpenFriends={isConnected && telemetry.peer_savable ? () => openSettings("connections") : undefined}
-            onStopHosting={() => void handleStop(!!saved.autoHostEndpoint && !telemetry.saved_session && !autoSuspended)}
+            onStopHosting={() => { setAlwaysPaused(true); void handleStop(!!saved.autoHostEndpoint && !telemetry.saved_session && !autoSuspended); }}
           />
         </div>
       ) : (
@@ -982,6 +1101,27 @@ export function App() {
                 <header className="vmax-home">
                   <div><h1>Connect to a computer</h1><p>Paste the host’s invite, scan its QR code, or pick a computer on your network.</p></div>
                 </header>
+              )}
+              {page === "home" && signedIn && (
+                <section className="vmax-form" aria-label="My devices">
+                  <div className="vmax-row">
+                    <span><strong>My devices</strong><small>Signed in with the same account. Connect without a code.</small></span>
+                    <button type="button" className="vmax-secondary" aria-label="Refresh my devices" onClick={() => void refreshAccountDevices()}><RefreshCw size={16} /></button>
+                  </div>
+                  {accountDevices.length === 0 && !accountDevicesError && (
+                    <p className="vmax-status">No other devices yet. Sign in on your other PC and turn on “Always available” there.</p>
+                  )}
+                  {accountDevices.length > 0 && <div className="vmax-list">{accountDevices.map((device) => (
+                    <div className="vmax-computer" key={device.id}>
+                      <Monitor size={20} /><div><strong>{device.name}</strong><small>{deviceReady(device) ? "Ready to connect" : "Not hosting right now"}</small></div>
+                      <div className="vmax-chip-row">
+                        <button type="button" className="vmax-primary" disabled={!deviceReady(device) || busy || isSessionActive}
+                          onClick={() => device.invite && void handleJoin(undefined, false, { code: device.invite })}>Connect</button>
+                      </div>
+                    </div>
+                  ))}</div>}
+                  {accountDevicesError && <p className="vmax-status">{accountDevicesError}</p>}
+                </section>
               )}
               {page === "friends" && (
                 <header className="vmax-home">
@@ -1071,6 +1211,12 @@ export function App() {
                         onChange={(event) => setHostOnlyInput(event.target.checked)} />
                     </label>
                   </div>
+                  <label className="vmax-row">
+                    <span><strong>Always available</strong><small>{signedIn
+                      ? "Host whenever VmaX is open so your signed-in devices connect instantly"
+                      : "Host whenever VmaX is open. Sign in (Settings → Relay) so your devices find it without a code"}</small></span>
+                    <input type="checkbox" checked={alwaysAvailable} onChange={(event) => setAlwaysOn(event.target.checked)} />
+                  </label>
                   {displayError && <p className="vmax-error" role="alert">{displayError}</p>}
                   <button type="button" aria-label="Start Hosting" className="vmax-tile vmax-tile-primary" disabled={busy || isSessionActive} onClick={() => void handleStartHost()}>
                     <Globe size={20} /><span>Start Hosting<small>Works on your network and over the internet</small></span><ArrowRight size={16} />

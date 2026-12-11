@@ -374,7 +374,7 @@ pub async fn upload(config: &FirebaseConfig, pin: &str, custom_relay_url: Option
         .map_err(|e| e.to_string())??;
     let doc = to_document(&blob, &crate::relay_usage::flush());
     let response = http()
-        .patch(config.doc_url(&uid))
+        .patch(masked(&config.doc_url(&uid), &["relay_secrets", "usage_month", "usage_bytes"]))
         .bearer_auth(token)
         .json(&doc)
         .send()
@@ -385,6 +385,116 @@ pub async fn upload(config: &FirebaseConfig, pin: &str, custom_relay_url: Option
     } else {
         Err(firebase_error(&response.json().await.unwrap_or_default()))
     }
+}
+
+/// PATCH URL that writes only `fields`, leaving the rest of the document alone.
+fn masked(doc_url: &str, fields: &[&str]) -> String {
+    let mut url = url::Url::parse(doc_url).expect("valid Firestore URL");
+    for field in fields {
+        url.query_pairs_mut().append_pair("updateMask.fieldPaths", field);
+    }
+    url.to_string()
+}
+
+// ------------------------------------------------------- account devices ---
+
+/// One of the account's own devices. `invite` is its live host invite, if it is hosting.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AccountDevice {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub invite: Option<String>,
+    pub updated: i64,
+}
+
+/// Device ids become Firestore field names: keep them plain.
+pub fn device_id_ok(id: &str) -> bool {
+    (8..=40).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn device_field(id: &str) -> String {
+    format!("devices.d_{id}")
+}
+
+pub fn device_document(device: &AccountDevice) -> Value {
+    let invite = match &device.invite {
+        Some(invite) => json!({ "stringValue": invite }),
+        None => json!({ "nullValue": null }),
+    };
+    json!({ "fields": { "devices": { "mapValue": { "fields": { format!("d_{}", device.id): { "mapValue": { "fields": {
+        "name": { "stringValue": device.name },
+        "platform": { "stringValue": device.platform },
+        "invite": invite,
+        "updated": { "integerValue": device.updated.to_string() },
+    }}}}}}}})
+}
+
+pub fn devices_from_document(doc: &Value) -> Vec<AccountDevice> {
+    let Some(map) = doc.pointer("/fields/devices/mapValue/fields").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut devices: Vec<AccountDevice> = map
+        .iter()
+        .filter_map(|(key, value)| {
+            let id = key.strip_prefix("d_")?;
+            let fields = value.pointer("/mapValue/fields")?;
+            let text = |name: &str| fields.pointer(&format!("/{name}/stringValue")).and_then(Value::as_str).map(str::to_owned);
+            Some(AccountDevice {
+                id: id.to_owned(),
+                name: text("name").unwrap_or_else(|| "Device".into()),
+                platform: text("platform").unwrap_or_default(),
+                invite: text("invite").filter(|invite| invite.starts_with("vmax://")),
+                updated: fields
+                    .pointer("/updated/integerValue")
+                    .and_then(Value::as_str)
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0),
+            })
+        })
+        .collect();
+    devices.sort_by(|a, b| b.updated.cmp(&a.updated));
+    devices
+}
+
+/// Writes this device's entry (and its live invite, or none) under `/users/{uid}`.
+pub async fn publish_device(config: &FirebaseConfig, device: &AccountDevice) -> Result<(), String> {
+    if !device_id_ok(&device.id) {
+        return Err("Invalid device id.".into());
+    }
+    let (token, uid) = id_token(config).await?;
+    let response = http()
+        .patch(masked(&config.doc_url(&uid), &[&device_field(&device.id)]))
+        .bearer_auth(token)
+        .json(&device_document(device))
+        .send()
+        .await
+        .map_err(|e| format!("No connection to Firebase: {e}"))?;
+    if response.status().is_success() {
+        Ok(())
+    } else {
+        Err(firebase_error(&response.json().await.unwrap_or_default()))
+    }
+}
+
+/// The account's devices, newest first. Empty when nothing was published yet.
+pub async fn list_devices(config: &FirebaseConfig) -> Result<Vec<AccountDevice>, String> {
+    let (token, uid) = id_token(config).await?;
+    let response = http()
+        .get(config.doc_url(&uid))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| format!("No connection to Firebase: {e}"))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(Vec::new());
+    }
+    let ok = response.status().is_success();
+    let doc: Value = response.json().await.map_err(|e| e.to_string())?;
+    if !ok {
+        return Err(firebase_error(&doc));
+    }
+    Ok(devices_from_document(&doc))
 }
 
 /// Reads `/users/{uid}`, decrypts with `pin` and saves the keys locally.
@@ -467,6 +577,23 @@ mod tests {
         assert!(!text.contains("top secret"));
         assert_eq!(doc.pointer("/fields/usage_bytes/integerValue"), Some(&json!("42")));
         assert_eq!(from_document(&doc), Some(blob));
+    }
+
+    #[test]
+    fn device_entries_round_trip_and_upload_keeps_them() {
+        let device = AccountDevice {
+            id: "abc12345XYZ".into(),
+            name: "Gaming PC".into(),
+            platform: "windows".into(),
+            invite: Some("vmax://join/auto?ticket=t&key=k".into()),
+            updated: 42,
+        };
+        assert_eq!(devices_from_document(&device_document(&device)), vec![device.clone()]);
+        let offline = AccountDevice { invite: None, ..device };
+        assert_eq!(devices_from_document(&device_document(&offline))[0].invite, None);
+        assert!(!device_id_ok("short") && !device_id_ok("has.dot.inside") && device_id_ok("abc12345XYZ"));
+        let url = masked("https://x.test/users/u", &["relay_secrets", "devices.d_abc12345XYZ"]);
+        assert_eq!(url, "https://x.test/users/u?updateMask.fieldPaths=relay_secrets&updateMask.fieldPaths=devices.d_abc12345XYZ");
     }
 
     #[test]

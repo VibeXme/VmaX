@@ -1,3 +1,10 @@
+## VmaX 6.2.0
+
+- **Sign in on first launch (optional):** choose Google sign-in or skip. VmaX works fully without an account.
+- **My devices:** PCs signed in with the same Google account show up on the Connect page. Press Connect: no link, QR code or approval needed. Friends on other accounts still join with your invite link or QR code.
+- **Always available:** a hosting PC starts hosting when VmaX opens and again after every session, so your devices connect instantly.
+- **Stats overlay:** the stats bar no longer sits in a large black box while streaming on Windows.
+
 ## VmaX 6.1.1
 
 - **Stays peer-to-peer:** 6.1.0 could move a working direct connection onto the relay after one slow reading on Wi-Fi, and then never switch back. Direct now wins whenever it connects.

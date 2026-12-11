@@ -782,6 +782,31 @@ pub async fn sync_restore(app: AppHandle, pin: String) -> Result<Option<String>,
     Ok(crate::cloud_sync::restore(&sync_config(&app)?, &pin).await?.custom_relay_url)
 }
 
+/// Shows this device in the account's device list, with its live invite while hosting.
+#[tauri::command]
+pub async fn account_publish_device(app: AppHandle, device_id: String, invite: Option<String>) -> Result<(), String> {
+    let name = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| if cfg!(target_os = "android") { "Phone".into() } else { "Computer".into() });
+    let device = crate::cloud_sync::AccountDevice {
+        id: device_id,
+        name,
+        platform: std::env::consts::OS.into(),
+        invite: invite.filter(|invite| invite.starts_with("vmax://")),
+        updated: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0),
+    };
+    crate::cloud_sync::publish_device(&sync_config(&app)?, &device).await
+}
+
+/// Devices signed in to the same account.
+#[tauri::command]
+pub async fn account_devices(app: AppHandle) -> Result<Vec<crate::cloud_sync::AccountDevice>, String> {
+    crate::cloud_sync::list_devices(&sync_config(&app)?).await
+}
+
 /// Which relay keys are saved (never their values) and this month's Cloudflare usage.
 #[tauri::command]
 pub fn relay_secrets_status() -> RelaySecretsStatus {

@@ -297,8 +297,10 @@
   max-width: calc(100vw - 1.5rem);
   padding: 4px 12px;
   border: 1px solid #ffffff2b;
-  border-radius: 18px;
-  background: rgb(12 13 16 / 68%);
+  /* Solid and nearly square: on Windows the video window is cut open as a
+     rectangle under this bar, and anything see-through there shows black. */
+  border-radius: 6px;
+  background: rgb(12 13 16);
   color: #e6e9ef;
   font-size: clamp(9px, 2.5vw, 12px);
   font-variant-numeric: tabular-nums;

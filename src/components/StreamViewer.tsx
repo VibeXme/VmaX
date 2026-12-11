@@ -577,12 +577,12 @@ export function StreamViewer({
         width: Math.round((x + width) * scale) - Math.round(x * scale),
         height: Math.round((y + height) * scale) - Math.round(y * scale),
       });
-      // Snap the holes cut for the overlay to a 16 px grid: live numbers change the
-      // overlay's width every tick, and each region change repaints the video.
+      // Snap the holes cut for the overlay to a 4 px grid so tiny width changes don't
+      // repaint the video. A coarser grid left visible black margins around the stats.
       const snapped = (rect: DOMRect) => {
-        const left = Math.floor(rect.left / 16) * 16;
-        const top = Math.floor(rect.top / 16) * 16;
-        return pixels(left, top, Math.ceil(rect.right / 16) * 16 - left, Math.ceil(rect.bottom / 16) * 16 - top);
+        const left = Math.floor(rect.left / 4) * 4;
+        const top = Math.floor(rect.top / 4) * 4;
+        return pixels(left, top, Math.ceil(rect.right / 4) * 4 - left, Math.ceil(rect.bottom / 4) * 4 - top);
       };
       const controls = windowsClient
         ? Array.from(document.querySelectorAll("[data-stream-controls], [data-native-video-overlay]"))
