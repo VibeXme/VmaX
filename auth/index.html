@@ -8,7 +8,7 @@
 <main style="padding:24px">
   <h1 style="font-size:22px">VmaX sign-in</h1>
   <p id="msg">Returning to VmaX…</p>
-  <p><a id="go" hidden style="display:inline-block;padding:12px 22px;border-radius:10px;background:#2563eb;color:#fff;text-decoration:none">Open VmaX</a></p>
+  <p><a id="go" style="display:none;padding:12px 22px;border-radius:10px;background:#2563eb;color:#fff;text-decoration:none">Open VmaX</a></p>
 </main>
 <script>
   // Google puts the result in the #fragment; hand it to the app and drop it from history.
@@ -23,7 +23,7 @@
     const link = "vmax://auth?" + out;
     const go = document.getElementById("go");
     go.href = link;
-    go.hidden = false;
+    go.style.display = "inline-block";
     msg.textContent = out.get("error") ? "Sign-in was cancelled. Go back to VmaX." : "Signed in. Tap Open VmaX if the app didn't open.";
     location.href = link;
   }
