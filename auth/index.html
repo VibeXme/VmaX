@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>VmaX sign-in</title>
+<body style="margin:0;min-height:100vh;display:grid;place-items:center;font-family:system-ui,sans-serif;background:#09090b;color:#e4e4e7;text-align:center">
+<main style="padding:24px">
+  <h1 style="font-size:22px">VmaX sign-in</h1>
+  <p id="msg">Returning to VmaX…</p>
+  <p><a id="go" hidden style="display:inline-block;padding:12px 22px;border-radius:10px;background:#2563eb;color:#fff;text-decoration:none">Open VmaX</a></p>
+</main>
+<script>
+  // Google puts the result in the #fragment; hand it to the app and drop it from history.
+  const got = new URLSearchParams(location.hash.slice(1));
+  history.replaceState(null, "", location.pathname);
+  const out = new URLSearchParams();
+  for (const key of ["state", "id_token", "error"]) if (got.get(key)) out.set(key, got.get(key));
+  const msg = document.getElementById("msg");
+  if (!out.get("state")) {
+    msg.textContent = "Start Google sign-in from the VmaX app.";
+  } else {
+    const link = "vmax://auth?" + out;
+    const go = document.getElementById("go");
+    go.href = link;
+    go.hidden = false;
+    msg.textContent = out.get("error") ? "Sign-in was cancelled. Go back to VmaX." : "Signed in. Tap Open VmaX if the app didn't open.";
+    location.href = link;
+  }
+</script>
+</body>
+</html>
