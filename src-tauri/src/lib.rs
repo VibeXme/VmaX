@@ -46,7 +46,6 @@ mod relay_probe;
 mod relay_upgrade;
 mod turn_relay;
 mod relay_usage;
-pub mod path_policy;
 mod secret_store;
 mod cloud_sync;
 mod vmax_relay_client;

@@ -91,9 +91,16 @@ impl RtcLink {
         let (candidates, turn) = tokio::join!(
             crate::wan_transport::gather_candidates_with_upnp(&udp, stun, config.enable_stun && !relay_only),
             async {
-                // "Force Custom Relay" skips the shared regional relay.
-                if !config.relay_plan.prefer_custom
-                    && let Some(grant) = grant
+                // Forced relay tries the host's own relays first, but still falls back
+                // to the shared regional relay: with neither, media rides the slow
+                // public carrier relay and sessions drop.
+                if config.relay_plan.prefer_custom
+                    && let Some(turn) =
+                        TurnRelay::configured(config.custom_turn.clone(), config.relay_plan.clone()).await
+                {
+                    return Some(turn);
+                }
+                if let Some(grant) = grant
                     && grant.expires_at
                         > std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
@@ -109,6 +116,9 @@ impl RtcLink {
                     .await
                 {
                     return Some(turn);
+                }
+                if config.relay_plan.prefer_custom {
+                    return None; // own relays were already tried above
                 }
                 TurnRelay::configured(config.custom_turn.clone(), config.relay_plan.clone()).await
             },

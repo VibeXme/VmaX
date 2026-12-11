@@ -1712,7 +1712,7 @@ async fn run_p2p_session(
         mutual_auth,
         peer_candidates: &candidates,
     };
-    let mut probe_socket = (!relay_only && (!candidates.is_empty() || peer_turn.is_some()) && relay.is_some())
+    let probe_socket = (!relay_only && (!candidates.is_empty() || peer_turn.is_some()) && relay.is_some())
         .then(|| {
             socket2::SockRef::from(&udp_socket)
                 .try_clone()
@@ -1737,26 +1737,7 @@ async fn run_p2p_session(
             if matches!(result, Err(NetworkError::Cancelled)) {
                 return Err(NetworkError::Cancelled);
             }
-            // Direct wins unless its first round trips show heavy loss or a huge RTT and a relay is ready.
-            let keep_direct = result.as_ref().is_ok_and(|(_, connection)| {
-                use crate::path_policy::{DirectProbe, Path, RelayMode, choose, loss_pct};
-                let stats = connection.stats();
-                let probe = DirectProbe {
-                    rtt_ms: connection.rtt().as_millis().min(u128::from(u32::MAX)) as u32,
-                    loss_pct: loss_pct(stats.path.sent_packets, stats.path.lost_packets),
-                };
-                let mode = if relay_only { RelayMode::ForceRelay } else { RelayMode::Auto };
-                let path = choose(mode, Some(probe), turn.is_some() || peer_turn.is_some());
-                if path != Path::Direct {
-                    tracing::info!(?probe, "direct path rejected; using the relay");
-                }
-                path == Path::Direct
-            });
-            if result.is_ok() && !keep_direct {
-                // Stay on the relay instead of upgrading straight back to the rejected path.
-                probe_socket = None;
-            }
-            if agree_direct(signaling, keep_direct, &mut shutdown_rx).await? {
+            if agree_direct(signaling, result.is_ok(), &mut shutdown_rx).await? {
                 attempt = Some(result?);
             }
         }

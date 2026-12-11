@@ -48,7 +48,7 @@ Branch: `feat/far-distance-p2p-byo-relay-sync` (from `main` b3fea52). `main` was
   - Only the registered host can send out of its port, so it can't be used as an open relay.
   - Limits: 64 hosts, and idle ports close after 60 s.
   - Deploy guide: `deploy/udp-relay/README.md`.
-- **Path policy (`path_policy.rs`):** direct wins unless it failed, loses more than 2% of packets, or has RTT above 300 ms; in those cases a ready relay is used.
+- **Path choice:** direct wins whenever it connects; the relay is used only when direct fails or Force relay is on. (An earlier RTT-based fallback was removed: one slow handshake reading on Wi-Fi kept sessions on the relay.)
   - "Force relay" (the existing host toggle) tries the self-hosted relay first.
   - Limit: the choice is made when the session starts. Moving a live QUIC connection to another path mid-session is not done.
 - **Secrets:** stored on the host in a DPAPI-sealed file (`relay-secrets.bin`; owner-only 0600 outside Windows). The webview can only ask whether a key is saved. It never reads the key.
@@ -96,7 +96,6 @@ Tests added:
     | 10% | 50% |
     | 15% | 21% |
   - **Limit:** these numbers are for 35-packet frames with two parity packets per 16-packet block.
-- **Path policy:** the state machine in `path_policy::tests`.
 - **Encrypted sync** (`cloud_sync::tests`):
   - the PIN round-trip;
   - rejection of a wrong PIN, a different uid, or tampered ciphertext;
