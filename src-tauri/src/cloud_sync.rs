@@ -190,7 +190,7 @@ struct RefreshReply {
 }
 
 fn http() -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::turn_relay::https()
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .unwrap_or_default()
@@ -680,6 +680,12 @@ mod tests {
         assert!(!device_id_ok("short") && !device_id_ok("has.dot.inside") && device_id_ok("abc12345XYZ"));
         let url = masked("https://x.test/users/u", &["relay_secrets", "devices.d_abc12345XYZ"]);
         assert_eq!(url, "https://x.test/users/u?updateMask.fieldPaths=relay_secrets&updateMask.fieldPaths=devices.d_abc12345XYZ");
+    }
+
+    #[test]
+    fn https_client_builds_without_os_verifier() {
+        // Android aborted inside reqwest's OS verifier; the bundled roots must build anywhere.
+        crate::turn_relay::https().build().expect("client");
     }
 
     #[test]

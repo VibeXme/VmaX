@@ -166,7 +166,7 @@ impl Cloud {
             return Err("Supabase needs an HTTPS project URL and a publishable key".into());
         }
         Ok(Self {
-            http: reqwest::Client::builder()
+            http: crate::turn_relay::https()
                 .timeout(Duration::from_secs(10))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()

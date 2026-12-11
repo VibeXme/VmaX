@@ -9,6 +9,23 @@ use webrtc_util::Conn;
 #[path = "turn_tls.rs"]
 mod turn_tls;
 
+/// TLS with the bundled Mozilla roots. reqwest's default verifier asks the OS,
+/// and on Android that needs JNI setup VmaX never does: the first HTTPS request
+/// aborted the app ("rustls-platform-verifier … android.rs:90").
+pub(crate) fn webpki_tls() -> rustls::ClientConfig {
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("ring supports the default TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}
+
+/// Every reqwest client in VmaX goes through this.
+pub(crate) fn https() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().tls_backend_preconfigured(webpki_tls())
+}
+
 const ALLOCATION_TIMEOUT: Duration = Duration::from_millis(1500);
 const CLOUDFLARE_TIMEOUT: Duration = Duration::from_secs(2);
 // Short-lived: a leaked credential stops working within two hours.
@@ -117,7 +134,7 @@ fn cloudflare_endpoint(key_id: &str) -> Option<Url> {
 }
 
 fn credential_client() -> Option<reqwest::Client> {
-    reqwest::Client::builder()
+    https()
         .timeout(CLOUDFLARE_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()

@@ -28,15 +28,7 @@ struct Reader {
 
 impl TlsConn {
     pub(super) async fn connect(domain: &str, port: u16) -> io::Result<Self> {
-        let root = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(io::Error::other)?
-        .with_root_certificates(root)
-        .with_no_client_auth();
-        Self::connect_with_config(domain, port, Arc::new(config)).await
+        Self::connect_with_config(domain, port, Arc::new(super::webpki_tls())).await
     }
 
     async fn connect_with_config(
