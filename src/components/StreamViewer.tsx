@@ -59,6 +59,7 @@ interface StreamViewerProps {
   connected: boolean;
   relayed: boolean;
   connectionPath?: ConnectionPath | null;
+  activePeerAddr?: string | null;
   resolution: ResolutionOption;
   pingMs: number;
   packetLossPct?: number;
@@ -301,6 +302,7 @@ export function StreamViewer({
   connected,
   relayed,
   connectionPath,
+  activePeerAddr,
   resolution,
   pingMs,
   packetLossPct,
@@ -338,6 +340,19 @@ export function StreamViewer({
   const [decoderDropsPerSecond, setDecoderDropsPerSecond] = useState<number | null>(null);
   const watchdogNetwork = useRef({ received: videoPacketsReceived, pingMs, path: connectionPathLabel(connectionPath, relayed) });
   watchdogNetwork.current = { received: videoPacketsReceived, pingMs, path: connectionPathLabel(connectionPath, relayed) };
+  // RFC 3550-style smoothed jitter over successive RTT samples (pingMs changes per telemetry tick).
+  const [jitterMs, setJitterMs] = useState(0);
+  const prevPingMs = useRef<number | null>(null);
+  useEffect(() => {
+    if (pingMs <= 0) {
+      prevPingMs.current = null;
+      setJitterMs(0);
+      return;
+    }
+    const prev = prevPingMs.current;
+    prevPingMs.current = pingMs;
+    if (prev !== null) setJitterMs((j) => j + (Math.abs(pingMs - prev) - j) / 16);
+  }, [pingMs]);
   const droppedFramesRef = useRef(droppedFrames);
   droppedFramesRef.current = droppedFrames;
   useEffect(() => {
@@ -1684,7 +1699,7 @@ export function StreamViewer({
   const hideCursor = !hardwareCursor || pointerLocked;
   const touchButton =
     "inline-flex min-h-11 items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950 px-3.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800";
-  const pathLabel = connectionPathLabel(connectionPath, relayed);
+  const pathLabel = connectionPathLabel(connectionPath, relayed, activePeerAddr);
 
   // Parsec-exact 2-decimal-place telemetry calculations
   const displayDecodeMs =
@@ -1874,6 +1889,7 @@ export function StreamViewer({
                 </span>
                 <span className="stream-summary">
                   Ping {pingMs > 0 ? `${Math.round(pingMs)}ms` : "—"}
+                  {pingMs > 0 ? ` · Jitter ${Math.round(jitterMs)}ms` : ""}
                   {packetLossPct !== undefined ? ` · Loss ${packetLossPct.toFixed(1)}%` : ""}
                 </span>
                 <span

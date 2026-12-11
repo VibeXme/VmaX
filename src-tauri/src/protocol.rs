@@ -1533,3 +1533,128 @@ mod retransmit_tests {
         assert_eq!(completed(Some(r.push_datagram(&five[1]).unwrap())), (5, 0));
     }
 }
+
+#[cfg(test)]
+mod fec_loss_tests {
+    use super::*;
+
+    /// Group 16 with two parity shards is 12.5% overhead, the same parity budget
+    /// as the single-parity group 8 that `map_fec_group_size(12)` picks.
+    const GROUP: u8 = 16;
+    const FRAMES: u64 = 300;
+    const FRAME_BYTES: usize = 40_000;
+    const DATAGRAM: usize = 1_200;
+
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    struct Frame {
+        id: u64,
+        payload: Vec<u8>,
+        packets: Vec<Bytes>,
+    }
+
+    /// True when every FEC block lost no more shards (data or parity) than the
+    /// parity shards protecting it, which is the most the code can rebuild.
+    fn repairable(packets: &[Bytes], lost: &[bool]) -> bool {
+        let mut blocks: BTreeMap<usize, (usize, usize)> = BTreeMap::new(); // block -> (lost, parity shards)
+        for (packet, &gone) in packets.iter().zip(lost) {
+            let (header, _) = VideoChunkHeader::decode(packet).unwrap();
+            let block = if header.is_parity() {
+                header.chunk_idx as usize
+            } else {
+                header.chunk_idx as usize / usize::from(GROUP)
+            };
+            let entry = blocks.entry(block).or_default();
+            entry.0 += usize::from(gone);
+            entry.1 += usize::from(header.is_parity());
+        }
+        blocks.values().all(|&(lost, parity)| lost <= parity)
+    }
+
+    #[test]
+    fn fec_loss_two_shard_parity_heals_random_datagram_loss() {
+        let frames: Vec<Frame> = (1..=FRAMES)
+            .map(|id| {
+                let mut seed = id.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+                let payload: Vec<u8> = (0..FRAME_BYTES)
+                    .map(|_| (xorshift(&mut seed) >> 32) as u8)
+                    .collect();
+                let packets = packetize_video(
+                    VideoCodec::Hevc,
+                    id,
+                    id * 33_333,
+                    false,
+                    &payload,
+                    DATAGRAM,
+                    GROUP,
+                    true,
+                    crate::telemetry::FrameTelemetry::default(),
+                )
+                .unwrap();
+                Frame { id, payload, packets }
+            })
+            .collect();
+        let total: usize = frames.iter().map(|f| f.packets.len()).sum();
+        let parity: usize = frames
+            .iter()
+            .flat_map(|f| &f.packets)
+            .filter(|p| VideoChunkHeader::decode(p).unwrap().0.is_parity())
+            .count();
+        eprintln!("parity overhead: {:.1}% of datagrams", 100.0 * parity as f64 / total as f64);
+
+        let mut five_percent_delivered = 0usize;
+        for (loss_pct, loss_bp) in [(5u64, 500u64), (10, 1_000), (15, 1_500)] {
+            let mut receiver = VideoReassembler::new(Duration::from_secs(10));
+            let mut rng = 0x2545_F491_4F6C_DD1D_u64;
+            let mut delivered = 0usize;
+            let mut repairable_total = 0usize;
+            for frame in &frames {
+                let lost: Vec<bool> = frame
+                    .packets
+                    .iter()
+                    .map(|_| xorshift(&mut rng) % 10_000 < loss_bp)
+                    .collect();
+                let can_repair = repairable(&frame.packets, &lost);
+                repairable_total += usize::from(can_repair);
+                let mut done = false;
+                for (packet, &gone) in frame.packets.iter().zip(&lost) {
+                    if gone {
+                        continue;
+                    }
+                    if let ReassembleOutcome::Completed { frame: out, .. } =
+                        receiver.push_datagram(packet).unwrap()
+                    {
+                        assert_eq!(u64::from(out.frame_id), frame.id);
+                        assert!(
+                            out.payload.as_ref() == frame.payload.as_slice(),
+                            "loss {loss_pct}%: frame {} delivered with a wrong payload",
+                            frame.id
+                        );
+                        done = true;
+                    }
+                }
+                delivered += usize::from(done);
+                assert!(
+                    !can_repair || done,
+                    "loss {loss_pct}%: frame {} was repairable but not delivered",
+                    frame.id
+                );
+            }
+            eprintln!(
+                "loss {loss_pct}%: delivered {delivered}/{FRAMES} (repairable {repairable_total}/{FRAMES})"
+            );
+            if loss_pct == 5 {
+                five_percent_delivered = delivered;
+            }
+        }
+        assert!(
+            five_percent_delivered as f64 / FRAMES as f64 > 0.8, // 35-packet frames: a block fails at 3+ losses, so ~87% is the expected rate at 5%
+            "5% loss: delivered only {five_percent_delivered}/{FRAMES}"
+        );
+    }
+}

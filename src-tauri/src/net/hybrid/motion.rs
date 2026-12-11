@@ -5,12 +5,12 @@ use crate::protocol::{InputEvent, InputPacket};
 const RELATIVE_SIZE: usize = 26;
 
 #[derive(Default)]
-pub(super) struct History {
+pub(crate) struct History {
     previous: [Option<InputPacket>; 2],
 }
 
 impl History {
-    pub(super) fn encode(&mut self, packet: InputPacket) -> Bytes {
+    pub(crate) fn encode(&mut self, packet: InputPacket) -> Bytes {
         let current = packet.encode();
         if !relative(&packet) {
             return current;
@@ -26,11 +26,11 @@ impl History {
     }
 }
 
-pub(super) fn relative(packet: &InputPacket) -> bool {
+pub(crate) fn relative(packet: &InputPacket) -> bool {
     matches!(packet.event, InputEvent::MouseMoveRel { .. })
 }
 
-pub(super) fn receive(bytes: &[u8], last: &mut Option<u64>, mut emit: impl FnMut(InputPacket)) {
+pub(crate) fn receive(bytes: &[u8], last: &mut Option<u64>, mut emit: impl FnMut(InputPacket)) {
     let Ok(current) = InputPacket::decode(bytes) else {
         return;
     };

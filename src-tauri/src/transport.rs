@@ -593,10 +593,11 @@ impl AdaptiveFec {
         self.last_signal = signal;
         let loss = f32::from(signal.loss_permille);
         let ack_loss = f32::from(signal.ack_loss_permille);
+        // 10% floor: far-distance links lose 1-3% in bursts, and a resend costs a full round trip.
         let mut target = if signal.rtt_ms >= 45 || signal.jitter_us >= 4_000 {
-            10.0
+            12.0
         } else {
-            2.0
+            10.0
         };
         target += loss * 0.20; // 3% media loss -> +6%
         target += ack_loss * 0.60; // 3% feedback loss -> +18%
@@ -609,7 +610,7 @@ impl AdaptiveFec {
         target = if signal.loss_permille > 20 || signal.ack_loss_permille > 30 {
             25.0
         } else {
-            target.clamp(2.0, 25.0)
+            target.clamp(10.0, 25.0)
         };
 
         // A single parity shard gives 100/k; above 10% use two shards, which
@@ -701,11 +702,12 @@ mod tests {
     }
 
     #[test]
-    fn fec_stays_at_two_percent_on_a_clean_link() {
+    fn fec_keeps_a_ten_percent_floor_on_a_clean_link() {
+        // Long-distance links lose packets in bursts the loss counter has not seen yet.
         let mut fec = AdaptiveFec::new();
         let decision = fec.observe(FecSignal::default(), Instant::now());
-        assert_eq!(decision.parity_pct, 2);
-        assert_eq!(decision.group_size, 50);
+        assert_eq!(decision.parity_pct, 10);
+        assert_eq!(decision.group_size, 10);
         assert!(!decision.two_shard);
     }
 
