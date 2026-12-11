@@ -248,12 +248,14 @@ export function App() {
   const [account, setAccount] = useState<{ configured: boolean; signed_in: boolean; google: boolean } | null>(null);
   const [showFirstRun, setShowFirstRun] = useState(false);
   const [alwaysAvailable, setAlwaysAvailable] = useState(() => storedFlag("vmax.alwaysAvailable"));
-  // Pressing Stop pauses always-available hosting until VmaX restarts or it is switched on again.
-  const [alwaysPaused, setAlwaysPaused] = useState(false);
+  // Always available: this PC's wake link, published instead of an invite while it isn't hosting.
+  const [wakeLink, setWakeLink] = useState<string | null>(null);
+  const [wakingDevice, setWakingDevice] = useState<string | null>(null);
   const [accountDevices, setAccountDevices] = useState<AccountDevice[]>([]);
   const [accountDevicesError, setAccountDevicesError] = useState<string | null>(null);
   const thisDevice = useRef(deviceId());
-  const alwaysAttempts = useRef(0);
+  // Set while a session runs that a wake request started: it ends when the guest leaves.
+  const wakeSession = useRef<{ sawGuest: boolean; hosting?: boolean; timer?: number } | null>(null);
   const [lastFriend, setLastFriend] = useState<string | null>(null);
   const [lastJoin, setLastJoin] = useState<{ fingerprint: string } | { code: string; endpoint: string } | null>(null);
   const pendingJoin = useRef<typeof lastJoin>(null);
@@ -830,29 +832,88 @@ export function App() {
   const signedIn = !!account?.signed_in;
   const hostInvite = telemetry.role === "host" ? telemetry.invite_uri : null;
 
-  // A hosting PC shares its live invite with the account's other devices (null when it stops).
+  // A PC shares its live invite, or its wake link while idle, with the account's other devices.
+  const publishedInvite = hostInvite ?? wakeLink;
   useEffect(() => {
     if (!signedIn || !canHost) return;
-    const publish = () => void invoke("account_publish_device", { deviceId: thisDevice.current, invite: hostInvite }).catch(() => {});
+    const publish = () => void invoke("account_publish_device", { deviceId: thisDevice.current, invite: publishedInvite }).catch(() => {});
     const timer = window.setTimeout(publish, 500);
     // Heartbeat: other devices treat an entry older than DEVICE_STALE_SECONDS as offline.
-    const heartbeat = hostInvite ? window.setInterval(publish, 5 * 60_000) : undefined;
+    const heartbeat = publishedInvite ? window.setInterval(publish, 5 * 60_000) : undefined;
     return () => { window.clearTimeout(timer); window.clearInterval(heartbeat); };
-  }, [signedIn, canHost, hostInvite]);
-  useEffect(() => { if (hostInvite) alwaysAttempts.current = 0; }, [hostInvite]);
+  }, [signedIn, canHost, publishedInvite]);
 
-  // Always available: host whenever VmaX is idle, so other devices connect instantly.
+  // Always available: listen for wake requests (no capture, no encoder) instead of hosting.
   useEffect(() => {
-    if (!canHost || !alwaysAvailable || alwaysPaused || !hasTauriRuntime() || busy || isSessionActive
-      || view !== "lobby" || settingsOpen || qrOpen || showFirstRun || saved.autoHostEndpoint) return;
-    // Back off when hosting keeps failing; a working host resets the count.
-    const delay = Math.min(60_000, 1500 * 2 ** Math.min(alwaysAttempts.current, 6));
-    const timer = window.setTimeout(() => {
-      alwaysAttempts.current += 1;
-      void handleStartHost(undefined, true);
-    }, delay);
-    return () => window.clearTimeout(timer);
-  }, [canHost, alwaysAvailable, alwaysPaused, busy, isSessionActive, view, settingsOpen, qrOpen, showFirstRun, saved.autoHostEndpoint]);
+    if (!canHost || !hasTauriRuntime()) return;
+    if (!signedIn || !alwaysAvailable) {
+      setWakeLink(null);
+      void invoke("wake_listen", { on: false }).catch(() => {});
+      return;
+    }
+    let retry: number | undefined;
+    let current = true;
+    const start = () => void invoke<string | null>("wake_listen", { on: true })
+      .then((link) => { if (current) setWakeLink(link); })
+      .catch(() => { if (current) retry = window.setTimeout(start, 30_000); });
+    start();
+    return () => { current = false; window.clearTimeout(retry); };
+  }, [canHost, signedIn, alwaysAvailable]);
+
+  // A device asked to connect: host now. The listener replies with the invite.
+  const onWakeRequest = useRef<() => void>(() => {});
+  onWakeRequest.current = () => {
+    if (busy || isSessionActive) return;
+    const session: { sawGuest: boolean; hosting?: boolean; timer?: number } = { sawGuest: false };
+    // Nobody joined (the device gave up): stop again.
+    session.timer = window.setTimeout(() => { if (wakeSession.current === session && !session.sawGuest) void handleStop(); }, 120_000);
+    wakeSession.current = session;
+    void handleStartHost(undefined, true);
+  };
+  useEffect(() => {
+    if (!hasTauriRuntime()) return;
+    const unlisten = listen("vmax://wake-request", () => onWakeRequest.current());
+    return () => { void unlisten.then((stop) => stop()).catch(() => {}); };
+  }, []);
+  // The guest left: stop hosting after a grace period that covers a quick reconnect.
+  useEffect(() => {
+    const session = wakeSession.current;
+    if (!session) return;
+    if (telemetry.role !== "host") {
+      if (session.hosting) { // Stopped by hand or by a timer.
+        window.clearTimeout(session.timer);
+        wakeSession.current = null;
+      }
+      return;
+    }
+    session.hosting = true;
+    if (telemetry.phase === "connected") {
+      session.sawGuest = true;
+      window.clearTimeout(session.timer);
+      return;
+    }
+    if (!session.sawGuest) return;
+    window.clearTimeout(session.timer);
+    session.timer = window.setTimeout(() => { if (wakeSession.current === session) void handleStop(); }, 60_000);
+  }, [telemetry.phase, telemetry.role]);
+
+  async function connectToDevice(device: AccountDevice) {
+    if (!device.invite) return;
+    let invite = device.invite;
+    if (invite.startsWith("vmax://wake")) {
+      setUiError(null);
+      setWakingDevice(device.id);
+      try {
+        invite = await invoke<string>("wake_device", { link: invite });
+      } catch (error) {
+        setUiError(`Could not wake ${device.name}: ${String(error)}`);
+        return;
+      } finally {
+        setWakingDevice(null);
+      }
+    }
+    void handleJoin(undefined, false, { code: invite });
+  }
 
   async function refreshAccountDevices() {
     if (!signedIn) return;
@@ -914,7 +975,6 @@ export function App() {
 
   function setAlwaysOn(on: boolean) {
     setAlwaysAvailable(on);
-    setAlwaysPaused(false);
     storeFlag("vmax.alwaysAvailable", on);
   }
 
@@ -1131,7 +1191,7 @@ export function App() {
             }}
             switchingToApprovedHosting={!!saved.autoHostEndpoint && !telemetry.saved_session && !autoSuspended}
             onOpenFriends={isConnected && telemetry.peer_savable ? () => openSettings("connections") : undefined}
-            onStopHosting={() => { setAlwaysPaused(true); void handleStop(!!saved.autoHostEndpoint && !telemetry.saved_session && !autoSuspended); }}
+            onStopHosting={() => { void handleStop(!!saved.autoHostEndpoint && !telemetry.saved_session && !autoSuspended); }}
           />
         </div>
       ) : (
@@ -1163,8 +1223,8 @@ export function App() {
                     <div className="vmax-computer" key={device.id}>
                       <Monitor size={20} /><div><strong>{device.name}</strong><small>{deviceReady(device) ? "Ready to connect" : "Not hosting right now"}</small></div>
                       <div className="vmax-chip-row">
-                        <button type="button" className="vmax-primary" disabled={!deviceReady(device) || busy || isSessionActive}
-                          onClick={() => device.invite && void handleJoin(undefined, false, { code: device.invite })}>Connect</button>
+                        <button type="button" className="vmax-primary" disabled={!deviceReady(device) || busy || isSessionActive || !!wakingDevice}
+                          onClick={() => void connectToDevice(device)}>{wakingDevice === device.id ? "Waking…" : "Connect"}</button>
                       </div>
                     </div>
                   ))}</div>}
@@ -1261,8 +1321,8 @@ export function App() {
                   </div>
                   <label className="vmax-row">
                     <span><strong>Always available</strong><small>{signedIn
-                      ? "Host whenever VmaX is open so your signed-in devices connect instantly"
-                      : "Host whenever VmaX is open. Sign in (Settings → Relay) so your devices find it without a code"}</small></span>
+                      ? "Your signed-in devices can start a session on this PC while VmaX is open, without hosting first"
+                      : "Sign in (Settings → Relay) so your devices can start a session on this PC without a code"}</small></span>
                     <input type="checkbox" checked={alwaysAvailable} onChange={(event) => setAlwaysOn(event.target.checked)} />
                   </label>
                   {displayError && <p className="vmax-error" role="alert">{displayError}</p>}

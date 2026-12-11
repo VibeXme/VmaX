@@ -573,6 +573,8 @@ pub fn run() {
             commands::sync_restore,
             commands::account_publish_device,
             commands::account_devices,
+            net::wake::wake_listen,
+            net::wake::wake_device,
             commands::account_save_settings,
             commands::account_load_settings,
             presence::identity_summary,

@@ -4,6 +4,7 @@ pub(crate) mod hybrid;
 pub(crate) mod regional;
 pub(crate) mod regional_wire;
 pub(crate) mod host;
+pub(crate) mod wake;
 
 use std::time::Duration;
 

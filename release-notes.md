@@ -1,3 +1,7 @@
+## VmaX 6.2.2
+
+- **Always available no longer means always hosting.** With it on, your PC just listens quietly: no screen capture, no encoder. When your phone or another PC on your account taps Connect, the PC starts hosting, the device joins, and hosting stops again a minute after it leaves.
+
 ## VmaX 6.2.1
 
 - **Google sign-in on Android and in every download.** Tap Sign in with Google, pick your account in the browser, and VmaX opens again signed in. Email sign-in still works too.
