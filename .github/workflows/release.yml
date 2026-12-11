@@ -8,6 +8,13 @@ on:
 permissions:
   contents: write
 
+# Optional account sync built into release apps. Unset secrets leave sync off.
+env:
+  VMAX_FIREBASE_API_KEY: ${{ secrets.VMAX_FIREBASE_API_KEY }}
+  VMAX_FIREBASE_PROJECT_ID: ${{ secrets.VMAX_FIREBASE_PROJECT_ID }}
+  VMAX_GOOGLE_CLIENT_ID: ${{ secrets.VMAX_GOOGLE_CLIENT_ID }}
+  VMAX_GOOGLE_CLIENT_SECRET: ${{ secrets.VMAX_GOOGLE_CLIENT_SECRET }}
+
 concurrency:
   group: vmax-release-${{ github.ref }}
   cancel-in-progress: true

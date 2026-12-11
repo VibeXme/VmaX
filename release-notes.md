@@ -1,3 +1,13 @@
+## VmaX 6.1.0
+
+Focus: steadier long-distance play, free relays you control, and optional sign-in.
+
+- **Better far-away connections:** VmaX tries a direct path first and only falls back to a relay when the direct path fails or is bad. Stronger error correction keeps the picture clean on lossy links.
+- **Free relays, no card needed:** add your own ExpressTURN (1,000 GB a month), Turnix or Metered account in Settings → Relay. Cloudflare and a self-hosted relay are also supported. VmaX never ships anyone else's keys.
+- **Cloudflare usage guard:** VmaX counts relay data, warns at 800 GB and pauses Cloudflare at 900 GB a month.
+- **Optional account sync:** sign in with Google or email to carry your relay keys to every PC. Keys are encrypted with your Sync PIN before they leave your PC. VmaX still works fully without signing in.
+- See SETUP.md for each optional step.
+
 ## VmaX 6.0.12
 
 Focus: no more "seizure" picture on bad internet, lower ping on mobile networks, safer public relays.

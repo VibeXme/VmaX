@@ -129,8 +129,8 @@ impl FirebaseConfig {
                 Some(Self {
                     api_key: option_env!("VMAX_FIREBASE_API_KEY")?.to_owned(),
                     project_id: option_env!("VMAX_FIREBASE_PROJECT_ID")?.to_owned(),
-                    google_client_id: option_env!("VMAX_GOOGLE_CLIENT_ID").map(str::to_owned),
-                    google_client_secret: option_env!("VMAX_GOOGLE_CLIENT_SECRET").map(str::to_owned),
+                    google_client_id: option_env!("VMAX_GOOGLE_CLIENT_ID").filter(|s| !s.is_empty()).map(str::to_owned),
+                    google_client_secret: option_env!("VMAX_GOOGLE_CLIENT_SECRET").filter(|s| !s.is_empty()).map(str::to_owned),
                 })
             })
             .filter(|config| {
