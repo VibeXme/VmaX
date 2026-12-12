@@ -73,8 +73,6 @@ flowchart LR
   PC["Your PC (host)"] <-->|"Direct, encrypted (QUIC over UDP)"| D["Phone or other PC"]
   PC <-.->|"Only if direct fails"| R["Relay"]
   R <-.-> D
-  PC -.->|"Find each other"| S["Signaling server"]
-  D -.-> S
 ```
 
 Each side checks the other's certificate against a SHA-256 fingerprint, so neither trusts an unknown computer.
