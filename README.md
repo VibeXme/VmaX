@@ -1,70 +1,110 @@
 <p align="center">
-  <img src="public/vmax-mark.png" width="112" height="112" alt="VmaX logo" />
+  <a href="https://vibexme.github.io/VmaX/"><img src="docs/screenshots/banner.png" alt="VmaX: play your PC from your phone. Click to open the website and try the demo." width="100%"></a>
 </p>
 
-<h1 align="center">VmaX</h1>
+<p align="center">
+  <a href="https://github.com/VibeXme/VmaX/releases/latest"><img src="https://img.shields.io/github/v/release/VibeXme/VmaX?style=for-the-badge&label=version&color=ff7a00&labelColor=0b1720" alt="Latest version"></a>
+  <a href="https://github.com/VibeXme/VmaX/releases"><img src="https://img.shields.io/github/downloads/VibeXme/VmaX/total?style=for-the-badge&color=19dceb&labelColor=0b1720" alt="Total downloads"></a>
+</p>
 
-<p align="center"><strong>Ultra-low-latency peer-to-peer remote desktop and game streaming for Windows and Android.</strong></p>
+<h3 align="center"><a href="https://vibexme.github.io/VmaX/">Try the demo in your browser</a></h3>
+<p align="center">Aim from the phone, set the ping yourself, and feel what 40 ms is like.</p>
 
-VmaX connects a **host** (the machine being streamed) to a **client** over a direct
-QUIC/UDP path when possible, and automatically falls back to an authenticated relay.
-Certificates are pinned with a SHA-256 fingerprint exchanged over the signaling
-channel, so neither side trusts an unverified peer.
+## Download
 
-![VmaX Quick Connect](docs/screenshots/home.png)
+| Your device | File | What it does |
+| --- | --- | --- |
+| **Windows 10 or 11** | [VmaX.exe](https://github.com/VibeXme/VmaX/releases/latest/download/VmaX.exe) | Host or view. One file, no installer |
+| **Android 8 or later** | [VmaX-Android-arm64.apk](https://github.com/VibeXme/VmaX/releases/latest/download/VmaX-Android-arm64.apk) | View and control, with a touch mouse and controller |
+| **Linux, 64-bit** | [AppImage](https://github.com/VibeXme/VmaX/releases/latest/download/VmaX-Linux-x86_64.AppImage), [.deb](https://github.com/VibeXme/VmaX/releases/latest/download/VmaX-Linux-amd64.deb) or [.rpm](https://github.com/VibeXme/VmaX/releases/latest/download/VmaX-Linux-x86_64.rpm) | View and control |
 
-## Features
+> [!NOTE]
+> VmaX isn't code-signed, so Windows shows "Unknown publisher". It also asks to run as administrator, so people you let in can use apps like Task Manager. You can turn that off in Settings.
 
-- **Low-latency transport** — QUIC over UDP with NAT traversal, relay fallback,
-  path migration and BBR-style congestion control.
-- **Hardware video** — H.264/HEVC encoding through NVENC or Media Foundation,
-  D3D11 decode, NV12 shader presentation and cursor compositing.
-- **Audio** — Opus with adaptive jitter buffering and device-level capture.
-- **Input** — remote keyboard, mouse and gamepad, plus an Android remote-keyboard
-  plugin and immersive full-screen streaming.
-- **Sessions** — invite links, 8-character codes, QR codes, LAN presence
-  discovery, saved computers and per-guest permissions.
-- **Accounts** — optional Supabase-backed identity, friends, presence and
-  device access control.
+## Start in a minute
+
+1. On the PC you want to share, open **Host** and press **Start Hosting**.
+2. Copy the invite link, or show the QR code.
+3. On the other device, open the link or tap **Scan QR**.
+
+> [!WARNING]
+> Treat the invite link like a password. Whoever has the full link joins without approval and can control your PC while you're hosting.
+
+<details>
+<summary><b>Other ways to join</b></summary>
+
+| Way | What the other person does | Do you approve it? |
+| --- | --- | --- |
+| Room code | Types your 8-character code | Yes |
+| Nearby | Picks your PC from the list on the same network | Yes, for new devices |
+| Your own devices | Signs in to your VmaX account and picks your PC | No |
+
+</details>
+
+## What you get
+
+- **1080p at 60 FPS by default**, encoded and decoded on your graphics hardware.
+- **A direct connection when possible.** A relay takes over only when the direct path fails or turns bad.
+- **Help on weak Wi-Fi.** Nearby connections resend lost packets, and the bitrate drops before your ping climbs.
+- **A phone that works as a mouse.** Swipe to look around in games, and hold Left or Right to drag or aim.
+- **Up to four people on one PC**, each with a controller. The first one also gets the keyboard and mouse.
+- **Control over guests.** Keyboard, mouse and controller each have their own switch.
+- **No account needed.** Sign in only if you want your devices and settings to follow you.
+
+Windows' own Yes/No prompts and the lock screen can't be controlled remotely. Someone has to answer those at the PC.
 
 ## Screenshots
 
-| Quick Connect | Hosting a session |
+| Connect | Host |
 | --- | --- |
-| ![Quick Connect](docs/screenshots/home.png) | ![Hosting](docs/screenshots/sessions.png) |
+| ![The Connect page, with a box for an invite link or code](docs/screenshots/home.png) | ![The Host page, with the Start Hosting button](docs/screenshots/sessions.png) |
 
-| Network options | Streaming settings |
-| --- | --- |
-| ![Network options](docs/screenshots/network-options.png) | ![Streaming settings](docs/screenshots/settings.png) |
+<details>
+<summary><b>Streaming settings</b></summary>
 
-## Downloads
+![Settings for resolution, frame rate and bitrate](docs/screenshots/settings.png)
 
-Build outputs are published on the [Releases](../../releases) page:
+</details>
 
-| File | Platform |
-| --- | --- |
-| `VmaX.exe` | Windows 10/11 (portable) |
-| `VmaX-Setup.exe` | Windows installer (NSIS) |
-| `VmaX-Android-arm64.apk` | Android 8.0+ (arm64-v8a) |
+## How it connects
 
-The Windows build is self-contained. The installer bundles the WebView2
-bootstrapper and the Visual C++ redistributable. The APK is signed for
-sideloading.
+```mermaid
+flowchart LR
+  PC["Your PC (host)"] <-->|"Direct, encrypted (QUIC over UDP)"| D["Phone or other PC"]
+  PC <-.->|"Only if direct fails"| R["Relay"]
+  R <-.-> D
+  PC -.->|"Find each other"| S["Signaling server"]
+  D -.-> S
+```
 
-## Repository layout
+Each side checks the other's certificate against a SHA-256 fingerprint, so neither trusts an unknown computer.
 
-| Path | Purpose |
-| --- | --- |
-| `src/` | React + TypeScript frontend |
-| `src-tauri/` | Rust backend (Tauri v2), capture, encode, transport |
-| `src-tauri/windows/` | NSIS installer script and prerequisites |
-| `src-tauri/shaders/` | HLSL shaders for NV12/CAS presentation |
-| `docs/screenshots/` | Screenshots used in this README |
-| `tools/` | Asset generation helpers |
-| `build_vmax_release.ps1` | Windows + installer + Android build driver |
-| `setup_android_env.ps1` | Android SDK/JDK/NDK environment setup |
+Playing over a long distance? The [setup guide](SETUP.md) shows how to add a free relay account in about three minutes.
 
-## Building
+## For developers
+
+<details>
+<summary><b>Run it and test it</b></summary>
+
+```powershell
+npm install
+npm run tauri dev
+```
+
+The Vite dev server listens on <http://localhost:1420>, matching `devUrl` in
+`src-tauri/tauri.conf.json`.
+
+### Tests
+
+```powershell
+cd src-tauri
+cargo test --lib
+```
+
+</details>
+
+<details>
+<summary><b>Build for Windows and Android</b></summary>
 
 ### Windows
 
@@ -105,7 +145,10 @@ Output: `VmaX-Android-arm64.apk`
 > the build script copies the compiled `libvmax_lib.so` into the Gradle project
 > before packaging.
 
-## Internet relay
+</details>
+
+<details>
+<summary><b>Set up or host a relay</b></summary>
 
 For a regional **Auto** endpoint with room codes and authenticated TURN over UDP and TLS, use the [regional VPS deployment guide](deploy/server/README.md).
 
@@ -165,43 +208,24 @@ host. Use a regional DNS name for each instance so both peers reach the same
 relay when using an invite. The relay software has no usage fee. Infrastructure
 and bandwidth depend on your hosting provider.
 
-## Development
+</details>
 
-```powershell
-npm install
-npm run tauri dev
-```
+<details>
+<summary><b>Where things are in this repo</b></summary>
 
-The Vite dev server listens on <http://localhost:1420>, matching `devUrl` in
-`src-tauri/tauri.conf.json`.
+| Path | Purpose |
+| --- | --- |
+| `src/` | React + TypeScript frontend |
+| `src-tauri/` | Rust backend (Tauri v2), capture, encode, transport |
+| `src-tauri/windows/` | NSIS installer script and prerequisites |
+| `relay-server/` | Signaling relay you can host yourself |
+| `src-tauri/shaders/` | HLSL shaders for NV12/CAS presentation |
+| `docs/screenshots/` | Screenshots used in this README |
+| `tools/` | Asset generation helpers |
+| `build_vmax_release.ps1` | Windows + installer + Android build driver |
+| `setup_android_env.ps1` | Android SDK/JDK/NDK environment setup |
 
-## Tests
-
-```powershell
-cd src-tauri
-cargo test --lib
-```
-
-## Fixes in 5.1.0
-
-- **Native 120 FPS gaming baseline** — Default preset now captures at the host's own display resolution ("Native") at a constant 120 FPS with a 60 Mbps adaptive ceiling. Congestion control trades bitrate before latency.
-- **New "Native" resolution option** — Keeps the host's exact display size (up to 8K); the encoder never upscales.
-- **One-frame repair window** — Jitter buffer reduced from 32 ms to 16 ms (one frame at 120 Hz).
-- **Stronger reconstruction sharpening** — Host sharpening 30 → viewer sharpening 55 for readable HUD text through 4:2:0.
-- **192 kbps Opus audio** — Up from 128 kbps for clearer voice and game audio.
-- **Windows power-throttling opt-out** — Disables EcoQoS so capture/encode threads keep full priority when window loses focus.
-- **Longer hole-punch budget** — Removed 1.5 s WAN cap; direct NAT traversal gets the full configured timeout.
-- **WebView2 background timer throttling disabled** — Keeps decode/present loop responsive.
-- **Duplicated LAN preset ID fixed** — Presets are now `native`, `lan`, `latency`, `esports`, and `showcase`.
-- Installed the rustls `ring` crypto provider exactly once at startup, fixing the
-  crash on the first TLS/signaling connection (both `ring` and `aws-lc-rs` are
-  enabled transitively, so rustls could not infer a provider).
-- Registered the `set_remote_keyboard` and `set_stream_immersive` commands with
-  the Tauri handler so Android remote input and immersive streaming work.
-- Aligned the Vite dev server with the Tauri `devUrl` (port 1420).
-- Removed duplicated theme variables and duplicated tracing initialization.
-- Bundled the VmaX logo into the UI and fixed the settings modal header/footer
-  layout.
+</details>
 
 ## License
 
