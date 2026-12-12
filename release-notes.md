@@ -1,3 +1,13 @@
+## VmaX 6.2.4
+
+Focus: fewer visible hitches on 2.4 GHz Wi-Fi, for PC and Android viewers.
+
+- **Wi-Fi stalls are now hidden, not just repaired.** 6.2.3 recovered most lost frames on 2.4 GHz, but they still arrived late and showed as a hitch, because the playback buffer ignored short stalls. The Windows and Android viewers now notice stalls that keep coming back and hold just enough video to cover them (50 ms at most). In simulated busy 2.4 GHz conditions, visible hitches fell from 52 to 10 in 30 seconds; on a weak signal, from 81 to 17.
+- **What it costs.** On those simulated 2.4 GHz links the buffer adds about 20 ms of delay (busy) to 40 ms (weak signal). A clean connection gets no extra delay, and a 40 ms internet connection about 1 ms.
+- **Resends get time to arrive.** A damaged frame now waits long enough for its missing packets even when the Wi-Fi radio stalls, so far fewer problems end in a full-picture refresh.
+
+These figures come from VmaX's network simulator, not from a real 2.4 GHz network.
+
 ## VmaX 6.2.3
 
 Focus: smooth play on 2.4 GHz Wi-Fi, for both the hosting PC and the viewer.

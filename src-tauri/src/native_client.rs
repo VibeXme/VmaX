@@ -290,7 +290,7 @@ struct Playout {
     /// Lowest recent `arrival - sent` offset (µs), i.e. the fastest transit seen.
     base_us: Option<i64>,
     /// How late recent frames were relative to `base_us` (µs).
-    lateness: [u32; 64],
+    lateness: [u32; Self::WINDOW],
     next: usize,
     filled: usize,
 }
@@ -300,9 +300,14 @@ impl Playout {
     const CLEAN_US: u32 = 2_000;
     /// Most delay added on a bad link; beyond this the latency costs more than a hitch.
     const MAX_DELAY_US: u32 = 50_000;
+    /// Frames remembered: ~8 s at 60 FPS, long enough to see stalls seconds apart.
+    const WINDOW: usize = 512;
+    const SECOND: usize = 64;
+    /// Occasional lateness under half a 60 Hz frame is not visible, so it earns no delay.
+    const VISIBLE_US: u32 = 8_000;
 
     fn new() -> Self {
-        Self { origin: Instant::now(), base_us: None, lateness: [0; 64], next: 0, filled: 0 }
+        Self { origin: Instant::now(), base_us: None, lateness: [0; Self::WINDOW], next: 0, filled: 0 }
     }
 
     fn now_us(&self, at: Instant) -> i64 {
@@ -325,7 +330,10 @@ impl Playout {
         self.filled = (self.filled + 1).min(self.lateness.len());
     }
 
-    /// Buffer to add: the 95th-percentile lateness, zero on a clean link.
+    /// Buffer to add: the 95th-percentile lateness, zero on a clean link. Wi-Fi stalls
+    /// hit too few frames to move a percentile but each is a visible hitch, so the buffer
+    /// also covers stalls seen in at least half of the last ~8 seconds. Rarer ones would
+    /// cost constant latency to hide a single hitch (see `repair_sim`).
     fn delay_us(&self) -> u32 {
         if self.filled < 16 {
             return 0;
@@ -334,6 +342,16 @@ impl Playout {
         let recent = &mut sorted[..self.filled];
         recent.sort_unstable();
         let p95 = recent[(self.filled * 95).div_ceil(100) - 1];
+        // Worst lateness in each ~1 s of the window, worst first.
+        let mut peaks = [0; Self::WINDOW / Self::SECOND];
+        for (peak, second) in peaks.iter_mut().zip(self.lateness.chunks(Self::SECOND)) {
+            *peak = second.iter().copied().max().unwrap_or(0);
+        }
+        peaks.sort_unstable_by(|a, b| b.cmp(a));
+        let recurring = peaks[peaks.len() / 2 - 1];
+        if recurring > Self::VISIBLE_US {
+            return recurring.min(Self::MAX_DELAY_US);
+        }
         if p95 <= Self::CLEAN_US { 0 } else { p95.min(Self::MAX_DELAY_US) }
     }
 
@@ -343,6 +361,34 @@ impl Playout {
         let left = due - self.now_us(Instant::now());
         (left > 0).then(|| Duration::from_micros(left.min(i64::from(Self::MAX_DELAY_US)) as u64))
     }
+}
+
+/// Replays decoder hand-offs `(arrival, host µs)` through `Playout` the way `play`
+/// does. Returns visible hitches (over 1.5 frame intervals) and the mean added delay.
+#[cfg(test)]
+pub(crate) fn replay_playout(frames: &[(Instant, u64)], interval: Duration) -> (u32, Duration) {
+    let mut playout = Playout { origin: frames[0].0, ..Playout::new() };
+    let (mut shown, mut hitches, mut total) = (None, 0, 0);
+    for (index, &(arrival, sent_us)) in frames.iter().enumerate() {
+        let due = |playout: &Playout, sent: u64| {
+            playout.base_us.map_or(0, |base| sent as i64 + base + i64::from(playout.delay_us()))
+        };
+        let at = playout.now_us(arrival).max(due(&playout, sent_us)).max(shown.unwrap_or(0));
+        total += at - playout.now_us(arrival);
+        // `behind` in `play`: the next frame is here and due, so this one is never shown.
+        let skipped = frames
+            .get(index + 1)
+            .is_some_and(|&(next, sent)| playout.now_us(next) <= at && due(&playout, sent) <= at);
+        playout.observe(arrival, sent_us);
+        if skipped {
+            continue;
+        }
+        if shown.is_some_and(|last| at - last > interval.as_micros() as i64 * 3 / 2) {
+            hitches += 1;
+        }
+        shown = Some(at);
+    }
+    (hitches, Duration::from_micros(total as u64 / frames.len() as u64))
 }
 
 #[cfg(test)]
@@ -372,6 +418,27 @@ mod playout_tests {
         assert!(bad.wait(0, delay).is_none());
         let sent_now = (bad.now_us(Instant::now()) - bad.base_us.unwrap()) as u64;
         assert!(bad.wait(sent_now, delay).is_some_and(|wait| wait.as_micros() as u32 <= delay));
+    }
+
+    #[test]
+    fn recurring_stalls_are_hidden_and_a_single_one_costs_no_latency() {
+        let interval = Duration::from_micros(16_667);
+        let start = Instant::now();
+        // Every `period` frames the radio holds packets for 25 ms.
+        let replay = |period: u64| {
+            let frames: Vec<_> = (0..1_800u64)
+                .map(|i| {
+                    let stalled = 25_000u64.saturating_sub(i % period * 16_667);
+                    let late = if i >= period { stalled } else { 0 };
+                    (start + Duration::from_micros(i * 16_667 + late), i * 16_667)
+                })
+                .collect();
+            replay_playout(&frames, interval)
+        };
+        let (hitches, _) = replay(60);
+        assert!(hitches <= 8, "{hitches} hitches: only the first stalls may show");
+        let (_, delay) = replay(1_000);
+        assert!(delay < Duration::from_millis(1), "{delay:?}");
     }
 
     #[test]

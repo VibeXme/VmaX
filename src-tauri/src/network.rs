@@ -2461,8 +2461,12 @@ fn video_reassembly_windows(
     base: Duration,
     rtt: Duration,
     variation: Duration,
+    repair: bool,
 ) -> (Duration, Duration) {
-    let allowance = (variation * 2).min(Duration::from_millis(60));
+    let mut allowance = (variation * 2).min(Duration::from_millis(60));
+    if repair {
+        allowance += REPAIR_WAIT;
+    }
     let delta = (base.max(rtt / 2) + allowance).min(Duration::from_millis(140));
     // The pacer may spend its entire recovery deadline serializing a large IDR.
     // Completed frames are delivered immediately regardless of this window.
@@ -2478,6 +2482,9 @@ fn video_reassembly_windows(
 const REPAIR_ON_RTT: Duration = Duration::from_millis(45);
 /// Turn repair off only well above `REPAIR_ON_RTT`, so RTT noise cannot flap it.
 const REPAIR_OFF_RTT: Duration = Duration::from_millis(60);
+/// Extra time a damaged frame waits for resent shards. Without it a 40 ms Wi-Fi
+/// stall expires the frame just before its repair lands and forces a keyframe.
+const REPAIR_WAIT: Duration = Duration::from_millis(60);
 
 fn repair_wanted(active: bool, rtt: Duration) -> bool {
     rtt <= if active { REPAIR_OFF_RTT } else { REPAIR_ON_RTT }
@@ -2556,19 +2563,23 @@ fn backlog_reports_saturation_only_against_a_known_cap() {
 fn jitter_extends_recovery_without_changing_the_stable_path_window() {
     let ms = Duration::from_millis;
     assert_eq!(
-        video_reassembly_windows(ms(18), ms(8), ms(0)),
+        video_reassembly_windows(ms(18), ms(8), ms(0), false),
         (ms(18), ms(500))
     );
     assert_eq!(
-        video_reassembly_windows(ms(18), ms(64), ms(0)),
+        video_reassembly_windows(ms(18), ms(8), ms(0), true),
+        (ms(78), ms(500))
+    );
+    assert_eq!(
+        video_reassembly_windows(ms(18), ms(64), ms(0), false),
         (ms(32), ms(500))
     );
     assert_eq!(
-        video_reassembly_windows(ms(18), ms(64), ms(14)),
+        video_reassembly_windows(ms(18), ms(64), ms(14), false),
         (ms(60), ms(500))
     );
     assert_eq!(
-        video_reassembly_windows(ms(18), ms(800), ms(150)),
+        video_reassembly_windows(ms(18), ms(800), ms(150), false),
         (ms(140), ms(500))
     );
     // Two 60 FPS frames would exceed the relay's 32 ms sender queue ceiling.
@@ -2669,7 +2680,7 @@ async fn run_quic_multiplex_loop(
             reassembler.enable_retransmit();
         }
         let mut variation = Duration::ZERO;
-        let (delta, keyframe) = video_reassembly_windows(jitter_window, rtt, variation);
+        let (delta, keyframe) = video_reassembly_windows(jitter_window, rtt, variation, repair);
         reassembler.set_jitter_windows(delta, keyframe);
         let mut next_rtt_sample = Instant::now() + Duration::from_millis(100);
         let mut next_drop_log = Instant::now() + Duration::from_secs(1);
@@ -2696,11 +2707,12 @@ async fn run_quic_multiplex_loop(
                         variation = variation * 3 / 4 + rtt.abs_diff(measured_rtt) / 4;
                         rtt = measured_rtt;
                         video_sync.rtt = rtt;
-                        let (delta, keyframe) = video_reassembly_windows(jitter_window, rtt, variation);
-                        reassembler.set_jitter_windows(delta, keyframe);
                         next_rtt_sample = now + Duration::from_millis(100);
-                        if role == SessionRole::Client && repair_wanted(repair, rtt) != repair {
-                            repair = !repair;
+                        let switch_repair = role == SessionRole::Client && repair_wanted(repair, rtt) != repair;
+                        repair ^= switch_repair;
+                        let (delta, keyframe) = video_reassembly_windows(jitter_window, rtt, variation, repair);
+                        reassembler.set_jitter_windows(delta, keyframe);
+                        if switch_repair {
                             tracing::info!(repair, rtt_ms = rtt.as_millis() as u64, "video NACK repair switched");
                             if let Some(outcome) = reassembler.set_retransmit(repair) {
                                 handle_video_outcome(
@@ -4897,6 +4909,8 @@ mod repair_sim {
         pub stutters: u32,
         /// Longest gap between decoder hand-offs.
         pub max_gap: Duration,
+        /// Decoder hand-offs: arrival and host timestamp (µs).
+        pub handoffs: Vec<(Instant, u64)>,
     }
 
     /// Drives the real client path (reassembler, `handle_video_outcome`,
@@ -4905,10 +4919,10 @@ mod repair_sim {
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
         let mut channel = Channel::new(Instant::now());
         let mut last_shown: Option<Instant> = None;
-        let window = (Duration::from_millis(30).max(link.rtt / 2) + link.jitter * 2)
-            .min(Duration::from_millis(140));
+        let (window, keyframe_window) =
+            video_reassembly_windows(Duration::from_millis(30), link.rtt, link.jitter, repair);
         let mut reasm = VideoReassembler::new(window);
-        reasm.set_jitter_windows(window, KEYFRAME_SEND_DEADLINE);
+        reasm.set_jitter_windows(window, keyframe_window);
         if repair {
             reasm.enable_retransmit();
         }
@@ -4925,6 +4939,7 @@ mod repair_sim {
             latency: Duration::ZERO,
             stutters: 0,
             max_gap: Duration::ZERO,
+            handoffs: Vec::new(),
         };
 
         let latest = LatestVideo::default();
@@ -4976,6 +4991,7 @@ mod repair_sim {
             // The decoder takes every frame the client handed over.
             for frame in latest.lock().unwrap().drain(..) {
                 res.delivered += 1;
+                res.handoffs.push((now, (interval * frame.frame_id).as_micros() as u64));
                 res.latency += now.saturating_duration_since(start + interval * frame.frame_id);
                 if let Some(last) = last_shown {
                     let gap = now.saturating_duration_since(last);
@@ -5053,7 +5069,8 @@ mod repair_sim {
 
     fn report(name: &str, link: &Link, repair: bool) -> Result {
         let seconds = std::env::var("VMAX_SIM_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
-        let r = run(link, seconds, 25_000_000, repair, fec_group());
+        let mbps = std::env::var("VMAX_SIM_MBPS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(25);
+        let r = run(link, seconds, mbps * 1_000_000, repair, fec_group());
         let pct = 100.0 * f64::from(r.delivered) / f64::from(r.sent.max(1));
         eprintln!(
             "{name:<10} repair={repair:<5} rtt={:>3}ms loss={:.1}% jitter={:>2}ms -> decodable {}/{} frames ({pct:.1}%), stutters={}, longest gap={:.0}ms, keyframe requests={}, latency={:.1}ms, nacks={}, resent={}",
@@ -5069,6 +5086,11 @@ mod repair_sim {
             r.nacks,
             r.resent,
         );
+        #[cfg(windows)]
+        {
+            let (hitches, delay) = crate::native_client::replay_playout(&r.handoffs, Duration::from_secs_f64(1.0 / 60.0));
+            eprintln!("{:<10} on screen: hitches={hitches}, playout delay={:.1}ms", "", delay.as_secs_f64() * 1000.0);
+        }
         r
     }
 

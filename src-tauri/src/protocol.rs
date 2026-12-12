@@ -1168,8 +1168,9 @@ pub struct VideoReassembler {
     pub(crate) expired: u64,
 }
 
-/// NACK attempts per frame before it is left to expire.
-const MAX_NACKS: u8 = 2;
+/// NACK attempts per frame before it is left to expire. A Wi-Fi loss burst or stall
+/// can swallow two in a row.
+const MAX_NACKS: u8 = 4;
 /// Whole-frame gaps tracked for NACKs.
 const MAX_MISSING_WHOLE: u64 = 8;
 
