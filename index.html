@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VmaX: play your PC from your phone</title>
+<meta name="description" content="VmaX streams your Windows PC to another PC, an Android phone or Linux. Share an invite link and take control.">
+<meta name="theme-color" content="#19dceb">
+<meta property="og:title" content="VmaX: play your PC from your phone">
+<meta property="og:description" content="Stream your Windows PC to another PC, an Android phone or Linux. Try the demo in your browser.">
+<meta property="og:image" content="https://vibexme.github.io/VmaX/img/banner.png">
+<meta property="og:type" content="website">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="img/vmax-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Gabarito:wght@600;800&family=Instrument+Sans:wght@400;600&display=swap">
+<style>
+:root{color-scheme:light;--cyan:#19dceb;--orange:#ff7a00;--ink:#0b1720;--deep:#0a3d49;--white:#fff;--soft:#dff8fb}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth;scroll-padding-top:16px}
+body{margin:0;background:var(--cyan);color:var(--ink);font:17px/1.55 "Instrument Sans",system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3,.btn,.brand,nav a,.seg button,output{font-family:Gabarito,"Segoe UI",system-ui,sans-serif}
+h1{font-weight:800;font-size:clamp(40px,5.6vw,76px);line-height:.98;letter-spacing:-.02em;margin:0 0 20px;text-wrap:balance}
+h2{font-weight:800;font-size:clamp(30px,3.8vw,50px);line-height:1.05;letter-spacing:-.015em;margin:0 0 16px;text-wrap:balance}
+h3{font-weight:600;font-size:22px;line-height:1.2;margin:0 0 6px}
+p{margin:0 0 16px;max-width:62ch}
+a{color:inherit;text-underline-offset:3px}
+img{max-width:100%;height:auto;display:block}
+:focus-visible{outline:3px solid var(--ink);outline-offset:3px}
+.dark :focus-visible{outline-color:var(--cyan)}
+.band{padding:clamp(48px,7vw,104px) max(5vw,18px);position:relative}
+.in{max-width:1240px;margin:0 auto;position:relative}
+.dark{background:var(--ink);color:#eefbfd}
+.white{background:var(--white)}
+.orange{background:var(--orange)}
+nav{display:flex;align-items:center;gap:8px 26px;flex-wrap:wrap;margin-bottom:clamp(28px,5vw,64px)}
+nav a{font-weight:600;text-decoration:none;min-height:44px;display:inline-flex;align-items:center}
+nav a:hover{text-decoration:underline}
+.brand{font-size:24px;font-weight:800;gap:10px;margin-right:auto}
+.btn{display:inline-flex;align-items:center;justify-content:center;min-height:54px;padding:12px 26px;border-radius:27px;font-size:19px;font-weight:600;text-decoration:none;border:3px solid var(--ink);background:var(--ink);color:#fff}
+.btn.line{background:transparent;color:var(--ink)}
+.btn:hover{background:#fff;color:var(--ink)}
+.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+
+/* Hero: the orange ring of the logo sits behind the two devices. */
+.hero{padding-top:20px;overflow:hidden}
+.hero .ring{position:absolute;width:min(760px,96vw);aspect-ratio:1;border-radius:50%;border:clamp(60px,9vw,124px) solid var(--orange);right:-9vw;top:120px}
+.cols{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:clamp(28px,4vw,64px);align-items:center}
+.small{font-size:15px;margin:14px 0 0}
+.stage{position:relative;padding-bottom:17%}
+.mon{background:var(--ink);border-radius:18px;padding:12px;position:relative}
+.mon::after{content:"";position:absolute;left:34%;right:34%;top:100%;height:26px;background:linear-gradient(#1c323f,#0b1720);clip-path:polygon(14% 0,86% 0,100% 100%,0 100%)}
+.mon canvas,.phone canvas{display:block;width:100%;border-radius:8px;background:var(--deep)}
+.mon canvas{aspect-ratio:16/9}
+.phone{position:absolute;right:-1%;bottom:0;width:58%;background:#132531;border-radius:26px;padding:9px 20px;border:3px solid #fff}
+.phone canvas{aspect-ratio:2/1;touch-action:none;cursor:grab;border-radius:10px}
+.phone canvas:active{cursor:grabbing}
+.fire{position:absolute;right:30px;bottom:18px;min-width:76px;min-height:46px;border-radius:12px;border:2px solid #ffffffa8;background:#0b1720b8;color:#fff;font:600 15px "Instrument Sans",system-ui,sans-serif;touch-action:manipulation;cursor:pointer}
+.fire:active{background:var(--orange);color:var(--ink)}
+.tag{position:absolute;left:24px;top:22px;background:var(--ink);color:#fff;border-radius:8px;padding:3px 10px;font-size:14px;font-weight:600;pointer-events:none}
+.phone .tag{left:30px;top:16px}
+.ping{margin-top:26px;background:#fff;border-radius:20px;padding:18px 22px;position:relative}
+.ping label{display:flex;justify-content:space-between;gap:12px;align-items:baseline;font-weight:600}
+.ping output{font-size:30px;font-weight:800;white-space:nowrap}
+.ping p{margin:4px 0 0;font-size:15px}
+input[type=range]{width:100%;height:44px;accent-color:var(--orange);margin:0;cursor:pointer}
+
+.seg{display:flex;flex-wrap:wrap;gap:8px;margin:28px 0 32px}
+.seg button{min-height:48px;padding:8px 22px;border-radius:24px;border:2px solid var(--ink);background:none;color:var(--ink);font-size:18px;font-weight:600;cursor:pointer}
+.seg button[aria-pressed=true]{background:var(--cyan)}
+.join{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:clamp(28px,5vw,72px);align-items:start}
+.join ol{margin:0 0 22px;padding-left:1.3em;font-size:19px}
+.join li{margin-bottom:12px;padding-left:6px}
+.join li::marker{font-family:Gabarito,sans-serif;font-weight:800}
+.need{background:var(--soft);border-radius:16px;padding:16px 20px;margin:0}
+.shot{border-radius:14px;box-shadow:-18px 18px 0 var(--orange)}
+.join figure{margin:0 0 18px 18px}
+
+.net{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:28px clamp(24px,4vw,56px);margin:36px 0 56px}
+.net p{color:#bcd3da;margin:0}
+.bars{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:10px 18px;align-items:center;max-width:900px}
+.bars b{grid-column:1/-1;font:600 20px Gabarito,sans-serif;margin-top:14px}
+.bar{height:38px;border-radius:19px;background:#38505c;color:#fff;display:flex;align-items:center;justify-content:flex-end;padding-right:14px;font:800 19px Gabarito,sans-serif;min-width:52px}
+.bar.now{background:var(--cyan);color:var(--ink)}
+.dark .note{color:#bcd3da;font-size:15px;margin-top:22px}
+
+.files{list-style:none;margin:32px 0 28px;padding:0;border-top:3px solid var(--ink)}
+.files li{border-bottom:3px solid var(--ink)}
+.files a{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,2fr) auto;gap:4px 24px;align-items:center;padding:18px 14px;text-decoration:none}
+.files a:hover,.files .mine a{background:var(--ink);color:#fff}
+.files strong{font:800 clamp(22px,2.4vw,30px)/1.1 Gabarito,sans-serif}
+.files em{font-style:normal;font-weight:600;white-space:nowrap}
+.faq details{border-bottom:2px solid var(--ink)}
+.faq summary{font:600 21px/1.3 Gabarito,sans-serif;padding:18px 0;cursor:pointer}
+.faq details p{padding-bottom:8px}
+footer{display:flex;flex-wrap:wrap;gap:8px 28px;align-items:center}
+footer span{margin-right:auto}
+@media(max-width:860px){
+ .cols,.join{grid-template-columns:minmax(0,1fr)}
+ .hero .ring{top:380px;right:-30vw}
+ .phone{width:78%}.stage{padding-bottom:34%}
+ .net{grid-template-columns:minmax(0,1fr)}
+ .files a{grid-template-columns:minmax(0,1fr) auto}.files a span{grid-row:2;grid-column:1/-1}
+ nav .opt{display:none}
+}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<header class="band hero"><div class="ring" aria-hidden="true"></div><div class="in">
+ <nav aria-label="Main">
+  <a class="brand" href="#top" id="top"><img src="img/vmax-icon.png" width="46" height="46" alt="">VmaX</a>
+  <a class="opt" href="#join">Ways to join</a><a class="opt" href="#wifi">On bad Wi-Fi</a><a href="#download">Download</a><a href="https://github.com/VibeXme/VmaX">GitHub</a>
+ </nav>
+ <div class="cols">
+  <div>
+   <h1>Play your PC from your phone</h1>
+   <p>VmaX streams your Windows PC to another PC, an Android phone or Linux. Share an invite link, and whoever opens it sees your screen and can use your mouse, keyboard and controller.</p>
+   <div class="row"><a class="btn" id="get" href="#download">Download VmaX</a><a class="btn line" href="#join">See how to join</a></div>
+   <p class="small"><span id="ver">Version 6.2.5</span>, free to download. No account needed.</p>
+  </div>
+  <div>
+   <div class="stage" id="demo">
+    <div class="mon"><canvas id="pc" aria-hidden="true"></canvas><span class="tag">Your PC</span></div>
+    <div class="phone"><canvas id="ph" tabindex="0" role="application" aria-label="Demo phone. Drag or use the arrow keys to aim. Tap or press space to shoot."></canvas><span class="tag" id="hint">Drag here, tap to shoot</span><button class="fire" id="fire" type="button">Left</button></div>
+   </div>
+   <div class="ping"><label for="ms">Set the ping <output id="out" for="ms">40 ms</output></label>
+    <input id="ms" type="range" min="4" max="250" value="40">
+    <p id="feel"></p></div>
+  </div>
+ </div>
+</div></header>
+
+<main>
+<section class="band white" id="join"><div class="in">
+ <h2>Pick how people get in</h2>
+ <p>You decide who joins and what they can touch. Keyboard, mouse and controller each have their own switch while you host.</p>
+ <div class="seg" id="seg" role="group" aria-label="Way to join"></div>
+ <div class="join">
+  <div aria-live="polite"><ol id="steps"></ol><p class="need" id="need"></p></div>
+  <figure><img class="shot" id="shot" src="img/host.png" width="1920" height="1240" alt="The Host page in VmaX, with the Start Hosting button" loading="lazy"></figure>
+ </div>
+</div></section>
+
+<section class="band dark" id="wifi"><div class="in">
+ <h2>Built for Wi-Fi that isn't perfect</h2>
+ <div class="net">
+  <div><h3>Direct first</h3><p>Your devices connect straight to each other when they can. A relay takes over only when the direct path fails or turns bad.</p></div>
+  <div><h3>Lost packets come back</h3><p>On a nearby connection VmaX asks for the missing pieces again, so a dropped packet doesn't freeze the picture.</p></div>
+  <div><h3>Bitrate that backs off</h3><p>When the link fills up, VmaX lowers the bitrate to keep your ping down, then climbs back.</p></div>
+ </div>
+ <h3>Visible hitches in 30 seconds of 2.4 GHz Wi-Fi</h3>
+ <div class="bars" id="bars"></div>
+ <p class="note">Measured in VmaX's own network simulator, not on a real network. Hiding the hitches adds about 20 to 40 ms of delay on links this bad, and none on a clean one.</p>
+</div></section>
+
+<section class="band orange" id="download"><div class="in">
+ <h2>Download VmaX</h2>
+ <p>Get it on both devices. The PC you want to share has to run Windows.</p>
+ <ul class="files" id="files"></ul>
+ <p><strong>Good to know on Windows:</strong> VmaX isn't code-signed, so Windows shows “Unknown publisher”. It also asks to run as administrator, so people you let in can use apps like Task Manager. You can turn that off in Settings.</p>
+ <p><a href="https://github.com/VibeXme/VmaX/releases/latest">Release notes and all files</a></p>
+</div></section>
+
+<section class="band white faq"><div class="in">
+ <h2>Questions</h2>
+ <details><summary>Can someone join without me knowing?</summary><p>They need one of these: your invite link, your approval after using the room code, a saved device you allowed to reconnect, or your own VmaX account. Treat the invite link like a password: whoever has it can control your PC while you're hosting.</p></details>
+ <details><summary>What can't be controlled remotely?</summary><p>Windows' own Yes/No administrator prompts and the lock screen. Someone has to answer those at the PC.</p></details>
+ <details><summary>Does it work away from home?</summary><p>Yes. VmaX tries a direct connection first and falls back to a relay. For long distances you can add a free relay account, which takes about three minutes. The <a href="https://github.com/VibeXme/VmaX/blob/main/SETUP.md">setup guide</a> shows how.</p></details>
+ <details><summary>Can friends play with me?</summary><p>Up to four people can join one PC, each with their own controller. The first one also gets the keyboard and mouse.</p></details>
+ <details><summary>Is there a Mac or iPhone version?</summary><p>Not at the moment. VmaX hosts on Windows, and you can view from Windows, Android and Linux.</p></details>
+</div></section>
+</main>
+<footer class="band dark" style="padding-block:32px"><span>VmaX by VibeXme</span><a href="https://github.com/VibeXme/VmaX">Source on GitHub</a><a href="https://github.com/VibeXme/VmaX/issues">Report a problem</a><a href="https://github.com/VibeXme/VmaX/blob/main/SETUP.md">Setup guide</a></footer>
+
+<script>
+{
+const $=id=>document.getElementById(id);
+
+/* ---- Ways to join ---- */
+const ways=[
+ ["Invite link",["On your PC, open Host and press Start Hosting.","Copy the full invite link, or show the QR code.","On the other device, open the link or tap Scan QR."],"They join right away, with no approval. Only send the link to people you trust.","host","The Host page in VmaX, with the Start Hosting button"],
+ ["Room code",["On your PC, press Start Hosting and read out the 8-character code.","On the other device, open Connect and type the code.","Press Allow on your PC."],"You approve each person who joins with just the code.","connect","The Connect page in VmaX, with a box for an invite link or code"],
+ ["Your own devices",["Sign in to the same VmaX account on both devices.","On your PC, turn on Always available.","On the other device, pick your PC from the list."],"No code and no approval. Your PC has to be awake with VmaX open.","host","The Host page in VmaX, with the Always available switch"],
+ ["Nearby",["Put both devices on the same network.","On your PC, press Start Hosting.","On the other device, open Connect, choose Nearby and pick your PC."],"There's nothing to type. You still approve new devices on your PC.","connect","The Connect page in VmaX, with the Nearby tab"]];
+function way(i){
+ [...$("seg").children].forEach((b,n)=>b.setAttribute("aria-pressed",n===i));
+ const w=ways[i];$("steps").innerHTML=w[1].map(s=>`<li>${s}</li>`).join("");$("need").textContent=w[2];
+ $("shot").src=`img/${w[3]}.png`;$("shot").alt=w[4];
+}
+$("seg").innerHTML=ways.map((w,i)=>`<button type="button" data-i="${i}">${w[0]}</button>`).join("");
+$("seg").onclick=e=>{const b=e.target.closest("button");if(b)way(+b.dataset.i)};
+way(0);
+
+/* ---- Bars ---- */
+$("bars").innerHTML=[["Busy network",52,10],["Weak signal",81,17]].map(([n,a,b])=>
+ `<b>${n}</b><span>6.2.3</span><div class="bar" style="width:${a/81*100}%">${a}</div><span>Now</span><div class="bar now" style="width:${b/81*100}%">${b}</div>`).join("");
+
+/* ---- Downloads ---- */
+const base="https://github.com/VibeXme/VmaX/releases/latest/download/";
+const files=[["Windows","Host or view. Windows 10 and 11. One file, no installer.","VmaX.exe","win"],["Android","View and control, with a touch mouse and controller. Android 8 or later.","VmaX-Android-arm64.apk","and"],
+ ["Linux AppImage","View and control. Runs on most 64-bit Linux systems.","VmaX-Linux-x86_64.AppImage","lin"],["Linux .deb","For Debian and Ubuntu.","VmaX-Linux-amd64.deb",""],["Linux .rpm","For Fedora and similar.","VmaX-Linux-x86_64.rpm",""]];
+const ua=navigator.userAgent,os=/Android/i.test(ua)?"and":/Windows/i.test(ua)?"win":/Linux|X11/i.test(ua)?"lin":"";
+$("files").innerHTML=files.map(f=>`<li class="${f[3]&&f[3]===os?"mine":""}"><a href="${base+f[2]}"><strong>${f[0]}</strong><span>${f[1]}</span><em data-f="${f[2]}">Download</em></a></li>`).join("");
+const mine=files.find(f=>f[3]&&f[3]===os);
+if(mine){$("get").href=base+mine[2];$("get").textContent="Download for "+mine[0].replace(" AppImage","")}
+fetch("https://api.github.com/repos/VibeXme/VmaX/releases/latest").then(r=>r.ok?r.json():Promise.reject()).then(r=>{
+ $("ver").textContent="Version "+String(r.tag_name).replace(/^v/,"");
+ for(const a of r.assets){const e=document.querySelector(`[data-f="${CSS.escape(a.name)}"]`);if(e)e.textContent=`Download, ${Math.round(a.size/1048576)} MB`}
+}).catch(()=>{});
+
+/* ---- Demo: input reaches the PC after half the ping, the picture returns after the other half ---- */
+const pc=$("pc"),ph=$("ph"),still=matchMedia("(prefers-reduced-motion:reduce)").matches;
+const wrap=d=>((d+540)%360)-180,clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+let ping=40,queue=[],past=[],seen=true,touched=false;
+const spot=y=>({yaw:y,pitch:Math.random()*15-1,r:2.6});
+let now={t:0,yaw:0,pitch:3,score:0,targets:[{yaw:13,pitch:6,r:2.8},{yaw:-15,pitch:9,r:2.4},{yaw:44,pitch:4,r:2.6},{yaw:-52,pitch:8,r:3},{yaw:100,pitch:6,r:2.6},{yaw:160,pitch:3,r:3},{yaw:-110,pitch:7,r:2.6}],pop:null,shot:-1e9};
+const send=e=>queue.push({...e,t:performance.now()});
+function step(t){
+ while(queue.length&&queue[0].t+ping/2<=t){
+  const e=queue.shift();now={...now};
+  if(e.shoot){now.shot=t;
+   const i=now.targets.findIndex(a=>Math.hypot(wrap(a.yaw-now.yaw),a.pitch-now.pitch)<a.r+.5);
+   if(i>=0){const a=now.targets[i];now.pop={...a,t};now.score++;now.targets=now.targets.slice();now.targets[i]=spot(wrap(now.yaw+(Math.random()<.5?-1:1)*(10+Math.random()*16)))}
+  }else{now.yaw=wrap(now.yaw+e.dx);now.pitch=clamp(now.pitch+e.dy,-4,18)}
+ }
+ now={...now,t};past.push(now);while(past.length>2&&past[1].t<t-400)past.shift();
+}
+function at(t){for(let i=past.length-1;i>=0;i--)if(past[i].t<=t)return past[i];return past[0]}
+const hill=(a,k)=>Math.sin(a*k*Math.PI/180)+.5*Math.sin(a*(k*2+1)*Math.PI/180+k);
+function draw(c,s){
+ const d=Math.min(devicePixelRatio||1,2),w=Math.round(c.clientWidth*d),h=Math.round(c.clientHeight*d);if(!w)return;
+ if(c.width!==w||c.height!==h){c.width=w;c.height=h}
+ const g=c.getContext("2d"),u=h/26,X=y=>w/2+wrap(y-s.yaw)*u,Y=p=>h/2-(p-s.pitch)*u;
+ let sky=g.createLinearGradient(0,Y(24),0,Y(-2));sky.addColorStop(0,"#0a3d49");sky.addColorStop(1,"#1fa9b8");g.fillStyle=sky;g.fillRect(0,0,w,h);
+ g.fillStyle="#d9fbff";g.beginPath();g.arc(X(22),Y(15),2.2*u,0,7);g.fill();
+ for(const [k,b,a,col] of [[5,1.6,1.5,"#147f8d"],[7,-.6,1.3,"#0d5a67"],[11,-3.2,.9,"#0b1720"]]){
+  g.fillStyle=col;g.beginPath();g.moveTo(0,h);for(let x=0;x<=w+6;x+=6)g.lineTo(x,Y(b+a*hill(s.yaw+(x-w/2)/u,k)));g.lineTo(w,h);g.fill()}
+ for(const a of s.targets){const x=X(a.yaw),y=Y(a.pitch),r=a.r*u;if(x<-r||x>w+r)continue;
+  g.lineWidth=r*.36;g.strokeStyle="#ff7a00";g.beginPath();g.arc(x,y,r*.8,0,7);g.stroke();g.fillStyle="#ff7a00";g.beginPath();g.arc(x,y,r*.26,0,7);g.fill()}
+ if(s.pop){const q=(s.t-s.pop.t)/350;if(q<1){g.globalAlpha=1-q;g.lineWidth=u*.5*(1-q)+1;g.strokeStyle="#fff";g.beginPath();g.arc(X(s.pop.yaw),Y(s.pop.pitch),s.pop.r*u*(1+q),0,7);g.stroke();g.globalAlpha=1}}
+ const hot=s.t-s.shot<90;g.strokeStyle=hot?"#19dceb":"#fff";g.lineWidth=Math.max(2,u*.18);const m=w/2,n=h/2;
+ g.beginPath();for(const [x,y] of [[1,0],[-1,0],[0,1],[0,-1]]){g.moveTo(m+x*u*.7,n+y*u*.7);g.lineTo(m+x*u*(hot?2.2:1.7),n+y*u*(hot?2.2:1.7))}g.stroke();
+ g.fillStyle="#fff";g.font=`800 ${u*2}px Gabarito,sans-serif`;g.textAlign="right";g.fillText(s.score,w-u,u*2.4);
+}
+let intro=still?1:0;
+function frame(){
+ if(seen){const t=performance.now();
+  if(!touched&&intro<1&&past.length){const d=.011,e=x=>x<.5?2*x*x:1-2*(1-x)**2,n=Math.min(1,intro+d);send({dx:(e(n)-e(intro))*13,dy:(e(n)-e(intro))*3});intro=n}
+  step(t);draw(pc,now);draw(ph,at(t-ping/2))}
+ requestAnimationFrame(frame);
+}
+new IntersectionObserver(e=>{seen=e[0].isIntersecting}).observe($("demo"));
+let drag=null;
+const used=()=>{if(!touched){touched=true;$("hint").textContent="Your phone"}};
+const shoot=()=>{used();send({shoot:true})};
+ph.onpointerdown=e=>{ph.setPointerCapture(e.pointerId);drag={x:e.clientX,y:e.clientY,far:0}};
+ph.onpointermove=e=>{if(!drag)return;const k=34/ph.clientHeight,x=e.clientX-drag.x,y=e.clientY-drag.y;drag.x=e.clientX;drag.y=e.clientY;drag.far+=Math.hypot(x,y);if(x||y){used();send({dx:x*k,dy:-y*k})}};
+ph.onpointerup=()=>{if(drag&&drag.far<6)shoot();drag=null};ph.onpointercancel=()=>{drag=null};
+$("fire").onpointerdown=e=>{e.preventDefault();shoot()};$("fire").onclick=e=>{if(!e.detail)shoot()};
+ph.onkeydown=e=>{const m={ArrowLeft:[-1.5,0],ArrowRight:[1.5,0],ArrowUp:[0,1.5],ArrowDown:[0,-1.5]}[e.key];
+ if(m){used();send({dx:m[0],dy:m[1]})}else if(e.key===" ")shoot();else return;e.preventDefault()};
+const feel=v=>v<=15?"Like two devices on the same home network.":v<=60?"A good internet connection. Most games still feel natural.":v<=120?"You'll notice it in fast games. Desktop work is fine.":"The picture trails your finger. This is why VmaX tries a direct connection first.";
+$("ms").oninput=()=>{ping=+$("ms").value;$("out").textContent=ping+" ms";$("feel").textContent=feel(ping)};
+$("ms").oninput();
+requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>
