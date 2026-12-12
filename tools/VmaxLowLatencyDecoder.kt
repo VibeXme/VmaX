@@ -1,11 +1,13 @@
 package com.vmax.app
 
 import android.app.Activity
+import android.content.Context
 import android.graphics.Color
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -72,6 +74,62 @@ object VmaxLowLatencyDecoder {
     }
     private val submitted = LinkedHashMap<Long, Long>()
     private val released = LinkedHashMap<Long, Long>()
+    // Render times (System.nanoTime) of frames handed to SurfaceFlinger ahead of time.
+    private val scheduled = ArrayDeque<Long>()
+    // Below this a frame is due now; scheduling it would only add a vsync of latency.
+    private const val SCHEDULE_MIN_NS = 1_500_000L
+    // Frames queued ahead hold codec output buffers; MTK HEVC can stall when it runs short.
+    private const val MAX_SCHEDULED = 3
+    // Wi-Fi power save parks the radio between beacons: tens of ms of jitter, worst on 2.4 GHz.
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    /**
+     * Adaptive playout, the same rule as the Windows viewer (`Playout` in native_client.rs):
+     * show each frame at host time + fastest transit seen + the 95th-percentile lateness.
+     * A clean link adds nothing. Wi-Fi that bunches frames up gets up to 50 ms, so a late
+     * frame and the one after it are not shown back to back (a stutter), or dropped.
+     * Lateness is measured after decode, so decoder hiccups are smoothed as well.
+     */
+    private object Playout {
+        private const val CLEAN_NS = 2_000_000L
+        const val MAX_DELAY_NS = 50_000_000L
+        private var baseNs: Long? = null
+        private val lateness = LongArray(64)
+        private var next = 0
+        private var filled = 0
+
+        fun reset() {
+            baseNs = null
+            next = 0
+            filled = 0
+        }
+
+        fun observe(nowNs: Long, ptsUs: Long) {
+            val offset = nowNs - ptsUs * 1_000L
+            val current = baseNs
+            // A new stream or a clock jump of over a second starts over; otherwise creep
+            // up so host clock drift cannot leave every frame "late".
+            val base = if (current != null && offset >= current && offset - current < 1_000_000_000L) {
+                current + maxOf((offset - current) / 512, 1_000L)
+            } else {
+                offset
+            }
+            baseNs = base
+            lateness[next] = maxOf(offset - base, 0L)
+            next = (next + 1) % lateness.size
+            filled = minOf(filled + 1, lateness.size)
+        }
+
+        fun delayNs(): Long {
+            if (filled < 16) return 0
+            val recent = lateness.copyOf(filled)
+            recent.sort()
+            val p95 = recent[(filled * 95 + 99) / 100 - 1]
+            return if (p95 <= CLEAN_NS) 0 else minOf(p95, MAX_DELAY_NS)
+        }
+
+        fun dueNs(ptsUs: Long): Long? = baseNs?.let { ptsUs * 1_000L + it + delayNs() }
+    }
     private val hardwareDecoders by lazy {
         MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter {
             !it.isEncoder && if (Build.VERSION.SDK_INT >= 29) {
@@ -165,7 +223,28 @@ object VmaxLowLatencyDecoder {
         runCatching { fastestMode(activity)?.refreshRate?.let { Math.round(it) } ?: 0 }.getOrDefault(0)
 
     /** Without a request Android keeps apps at 60 Hz even on a 120 Hz panel. */
+    /** Keeps Wi-Fi out of power save while video is on screen (Moonlight does the same). */
+    private fun holdWifi(activity: Activity, streaming: Boolean) {
+        if (!streaming) {
+            wifiLock?.let { lock -> runCatching { if (lock.isHeld) lock.release() } }
+            return
+        }
+        val lock = wifiLock ?: runCatching {
+            val wifi = activity.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            @Suppress("DEPRECATION")
+            val mode = if (Build.VERSION.SDK_INT >= 29) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifi.createWifiLock(mode, "VmaX:stream").apply { setReferenceCounted(false) }
+        }.getOrNull()?.also { wifiLock = it } ?: return
+        runCatching { if (!lock.isHeld) lock.acquire() }
+            .onFailure { android.util.Log.w("VmaX", "Wi-Fi low-latency lock unavailable", it) }
+    }
+
     private fun preferFastestMode(activity: Activity, streaming: Boolean) {
+        holdWifi(activity, streaming)
         val window = activity.window ?: return
         // Screen-off locks the app out of the network (sendmsg EPERM), so stay awake while streaming.
         if (streaming) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -318,7 +397,21 @@ object VmaxLowLatencyDecoder {
                                 return
                             }
                             val pts = info.presentationTimeUs
-                            nativeReportDecoded(elapsedUs(submitted.remove(pts), System.nanoTime()))
+                            val now = System.nanoTime()
+                            nativeReportDecoded(elapsedUs(submitted.remove(pts), now))
+                            Playout.observe(now, pts)
+                            while (scheduled.isNotEmpty() && scheduled.first() <= now) scheduled.removeFirst()
+                            val due = Playout.dueNs(pts)
+                            if (due != null && due - now > SCHEDULE_MIN_NS &&
+                                due - now <= Playout.MAX_DELAY_NS + SCHEDULE_MIN_NS &&
+                                scheduled.size < MAX_SCHEDULED
+                            ) {
+                                // Jittery link: SurfaceFlinger shows it on the vsync at `due`.
+                                remember(released, pts)
+                                source.releaseOutputBuffer(index, due)
+                                scheduled.addLast(due)
+                                return
+                            }
                             val previous = output
                             if (previous != null) source.releaseOutputBuffer(previous.index, false)
                             output = Output(index, pts)
@@ -411,6 +504,8 @@ object VmaxLowLatencyDecoder {
         outputHandler.removeCallbacks(renderPending)
         submitted.clear()
         released.clear()
+        scheduled.clear()
+        Playout.reset()
         try {
             active?.release()
         } catch (error: IllegalStateException) {

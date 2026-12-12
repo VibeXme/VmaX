@@ -1195,7 +1195,38 @@ impl VideoReassembler {
     /// Turns on in-order delivery with NACK-driven repair. Only enable when
     /// lost shards can be resent; otherwise a loss only waits out the window.
     pub fn enable_retransmit(&mut self) {
-        self.retransmit = true;
+        let _ = self.set_retransmit(true);
+    }
+
+    /// Turns NACK repair on or off mid-stream. Turning it off hands back the
+    /// newest frame in-order delivery was holding (older held frames count as
+    /// dropped, as in the default mode), so nothing waits out the window.
+    pub fn set_retransmit(&mut self, on: bool) -> Option<ReassembleOutcome> {
+        let was = std::mem::replace(&mut self.retransmit, on);
+        if !was || on {
+            return None;
+        }
+        self.missing_whole.clear();
+        let newest = self
+            .in_flight
+            .iter()
+            .rev()
+            .find(|(_, frame)| frame.is_complete())
+            .map(|(&id, _)| id)?;
+        let first = self.last_completed_frame.map_or(newest, |last| last + 1);
+        let dropped = (first..newest).filter(|id| !self.evicted.contains(id)).count() as u32;
+        let older: Vec<u64> = self.in_flight.range(..newest).map(|(&id, _)| id).collect();
+        for id in older {
+            self.retire_frame(id);
+        }
+        let frame = self.retire_frame(newest)?;
+        self.superseded += u64::from(dropped);
+        self.last_completed_frame = Some(newest);
+        self.evicted.retain(|&id| id > newest);
+        Some(ReassembleOutcome::Completed {
+            frame: frame.assemble(newest),
+            dropped_frames: dropped,
+        })
     }
 
     // Count data shards when an observed frame completes or expires. Recovered
@@ -1454,6 +1485,25 @@ mod retransmit_tests {
         let nack = VideoNack { frame_id: 7, chunks: vec![0, 3, 9] };
         assert_eq!(VideoNack::decode_datagram(&nack.encode_datagram()), Some(nack));
         assert_eq!(VideoNack::decode_datagram(&[ChannelId::Nack as u8, 0, 0]), None);
+    }
+
+    #[test]
+    fn turning_repair_off_releases_the_held_frame_at_once() {
+        let mut r = reassembler(100);
+        let (two, three) = (frame(2, false), frame(3, false));
+        let _ = r.push_datagram(&two[0]); // two[1] is lost
+        let _ = r.push_datagram(&three[0]);
+        assert!(matches!(r.push_datagram(&three[1]).unwrap(), ReassembleOutcome::Incomplete));
+        // Frame 3 waits for frame 2's repair; switching repair off hands it over now.
+        assert_eq!(completed(r.set_retransmit(false)), (3, 1));
+        assert!(r.set_retransmit(false).is_none());
+        assert!(r.take_ready().is_none());
+        assert!(r.nack_requests(Instant::now(), Duration::ZERO).is_empty());
+        // Back on: nothing is held, and later frames flow as usual.
+        assert!(r.set_retransmit(true).is_none());
+        let four = frame(4, false);
+        let _ = r.push_datagram(&four[0]);
+        assert_eq!(completed(Some(r.push_datagram(&four[1]).unwrap())), (4, 0));
     }
 
     #[test]

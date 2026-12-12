@@ -1300,6 +1300,9 @@ async fn spawn_session_inner(
     };
 
     let join_handle = tokio::spawn(async move {
+        // No background Wi-Fi scans while this session lives (host and viewer):
+        // each one is a ~100 ms stall on the radio. Restored when it drops.
+        let _wifi = crate::wifi_tuning::WifiStreamingGuard::acquire();
         let res = if let Some(host) = hybrid_host {
             crate::net::hybrid::run_host(host, config, video_rx, audio_rx, control_rx, event_tx.clone(), telemetry_ref.clone(), shutdown_rx).await
         } else if let Some(invite) = hybrid_invite {
@@ -2466,6 +2469,31 @@ fn video_reassembly_windows(
     (delta, KEYFRAME_SEND_DEADLINE)
 }
 
+/// NACK repair costs about one round trip per repaired frame. On a short path
+/// (home Wi-Fi, especially 2.4 GHz with its bursty loss) that is cheap and turns
+/// most lost frames, and the keyframe refreshes they trigger, into a few ms of
+/// delay; on a long path the wait costs more than it saves. See `repair_sim`.
+/// Sim at 40 ms/0.5% loss: decodable 96.9% -> 99.0% at no latency cost; at
+/// 80 ms it adds ~15 ms and more stutter; at 120 ms it gains nothing.
+const REPAIR_ON_RTT: Duration = Duration::from_millis(45);
+/// Turn repair off only well above `REPAIR_ON_RTT`, so RTT noise cannot flap it.
+const REPAIR_OFF_RTT: Duration = Duration::from_millis(60);
+
+fn repair_wanted(active: bool, rtt: Duration) -> bool {
+    rtt <= if active { REPAIR_OFF_RTT } else { REPAIR_ON_RTT }
+}
+
+#[cfg(test)]
+#[test]
+fn repair_follows_rtt_with_hysteresis() {
+    let ms = Duration::from_millis;
+    assert!(repair_wanted(false, ms(6)));
+    assert!(repair_wanted(false, ms(40)));
+    assert!(!repair_wanted(false, ms(50)));
+    assert!(repair_wanted(true, ms(55)));
+    assert!(!repair_wanted(true, ms(80)));
+}
+
 /// Whether the adaptive stepper sets the rate. Fixed mode holds its target while the
 /// link carries it; a congested link gets the stepper until it climbs back, because a
 /// full uplink adds far more latency than the lost quality is worth.
@@ -2632,11 +2660,14 @@ async fn run_quic_multiplex_loop(
     let dgram_task = tokio::spawn(async move {
         let latest_video = LatestVideo::default();
         let mut reassembler = VideoReassembler::new(jitter_window);
-        // NACK repair is off. repair_sim (decodable frames, keyframe requests, latency) shows no gain
-        // at 120 ms/1% loss and +12 points decodable at 80 ms/3% for +15-35 ms mean latency.
-        // shortcut: repair path kept but disabled, re-enable only if a lossy-link test proves a gain.
-        // reassembler.enable_retransmit();
         let mut rtt = dgram_conn.rtt();
+        // NACK repair only on short paths: repair_sim shows no gain at 120 ms/1% loss and
+        // +15 ms latency at 80 ms, but on 2.4 GHz Wi-Fi (6 ms, bursty 2% loss) decodable
+        // frames rise from 91% to 99% and keyframe refreshes fall 11 -> 1 for ~1 ms.
+        let mut repair = role == SessionRole::Client && repair_wanted(false, rtt);
+        if repair {
+            reassembler.enable_retransmit();
+        }
         let mut variation = Duration::ZERO;
         let (delta, keyframe) = video_reassembly_windows(jitter_window, rtt, variation);
         reassembler.set_jitter_windows(delta, keyframe);
@@ -2668,6 +2699,21 @@ async fn run_quic_multiplex_loop(
                         let (delta, keyframe) = video_reassembly_windows(jitter_window, rtt, variation);
                         reassembler.set_jitter_windows(delta, keyframe);
                         next_rtt_sample = now + Duration::from_millis(100);
+                        if role == SessionRole::Client && repair_wanted(repair, rtt) != repair {
+                            repair = !repair;
+                            tracing::info!(repair, rtt_ms = rtt.as_millis() as u64, "video NACK repair switched");
+                            if let Some(outcome) = reassembler.set_retransmit(repair) {
+                                handle_video_outcome(
+                                    Ok(outcome),
+                                    &latest_video,
+                                    &mut video_sync,
+                                    &dgram_counters,
+                                    &dgram_events,
+                                    &dgram_ctrl_tx,
+                                    feedback_builder.as_mut(),
+                                );
+                            }
+                        }
                     }
                     handle_inbound_media_datagram(
                         &dgram,
@@ -4776,6 +4822,64 @@ mod repair_sim {
         pub rtt: Duration,
         pub loss: f64,
         pub jitter: Duration,
+        /// Mean length of a loss burst; zero means independent losses.
+        pub burst: Duration,
+        /// Mean time between airtime stalls (Wi-Fi retries, scans); zero means none.
+        pub stall_every: Duration,
+        /// How long a stall holds the radio; packets sent meanwhile arrive bunched.
+        pub stall_len: Duration,
+    }
+
+    impl Link {
+        pub fn simple(rtt: Duration, loss: f64, jitter: Duration) -> Self {
+            Self { rtt, loss, jitter, burst: Duration::ZERO, stall_every: Duration::ZERO, stall_len: Duration::ZERO }
+        }
+    }
+
+    /// One shared radio channel: bursty loss, and stalls that bunch packets up
+    /// the way 2.4 GHz Wi-Fi does under interference.
+    struct Channel {
+        outage: (Instant, Instant),
+        stall: (Instant, Instant),
+    }
+
+    impl Channel {
+        fn new(start: Instant) -> Self {
+            Self { outage: (start, start), stall: (start, start) }
+        }
+
+        fn exp(rng: &mut Rng, mean: Duration) -> Duration {
+            Duration::from_secs_f64(-mean.as_secs_f64() * (1.0 - rng.unit()).ln())
+        }
+
+        /// Arrival time of a datagram sent at `at`, or `None` if it is lost.
+        fn carry(&mut self, link: &Link, at: Instant, rng: &mut Rng) -> Option<Instant> {
+            if link.burst.is_zero() {
+                if rng.unit() < link.loss {
+                    return None;
+                }
+            } else if link.loss > 0.0 {
+                while at >= self.outage.1 {
+                    let gap = link.burst.mul_f64((1.0 - link.loss) / link.loss);
+                    let start = self.outage.1 + Self::exp(rng, gap);
+                    self.outage = (start, start + Self::exp(rng, link.burst));
+                }
+                if at >= self.outage.0 {
+                    return None;
+                }
+            }
+            let mut depart = at;
+            if !link.stall_every.is_zero() {
+                while at >= self.stall.1 {
+                    let start = self.stall.1 + Self::exp(rng, link.stall_every);
+                    self.stall = (start, start + link.stall_len);
+                }
+                if at >= self.stall.0 {
+                    depart = self.stall.1;
+                }
+            }
+            Some(depart + link.rtt / 2 + link.jitter.mul_f64(rng.unit()))
+        }
     }
 
     #[derive(Debug)]
@@ -4789,16 +4893,18 @@ mod repair_sim {
         pub resent: u32,
         /// Mean time from a frame's send to its hand-off to the decoder.
         pub latency: Duration,
+        /// Gaps between decoder hand-offs longer than 2.5 frame intervals.
+        pub stutters: u32,
+        /// Longest gap between decoder hand-offs.
+        pub max_gap: Duration,
     }
 
     /// Drives the real client path (reassembler, `handle_video_outcome`,
     /// `VideoSyncRequest`) and models the host answering a request with an IDR.
     pub fn run(link: &Link, seconds: u64, bitrate_bps: u64, repair: bool, fec_group: u8) -> Result {
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-        let chance = |p: f64, rng: &mut Rng| rng.unit() < p;
-        let one_way = |rng: &mut Rng| {
-            link.rtt / 2 + Duration::from_secs_f64(link.jitter.as_secs_f64() * rng.unit())
-        };
+        let mut channel = Channel::new(Instant::now());
+        let mut last_shown: Option<Instant> = None;
         let window = (Duration::from_millis(30).max(link.rtt / 2) + link.jitter * 2)
             .min(Duration::from_millis(140));
         let mut reasm = VideoReassembler::new(window);
@@ -4810,7 +4916,16 @@ mod repair_sim {
         let mut cache = RetransmitCache::default();
         let mut queue: BTreeMap<(Instant, u64), Ev> = BTreeMap::new();
         let mut seq = 0u64;
-        let mut res = Result { sent: 0, delivered: 0, requests: 0, nacks: 0, resent: 0, latency: Duration::ZERO };
+        let mut res = Result {
+            sent: 0,
+            delivered: 0,
+            requests: 0,
+            nacks: 0,
+            resent: 0,
+            latency: Duration::ZERO,
+            stutters: 0,
+            max_gap: Duration::ZERO,
+        };
 
         let latest = LatestVideo::default();
         let counters = SessionCounters::default();
@@ -4844,9 +4959,8 @@ mod repair_sim {
                     Ev::Nack(nack) => {
                         for datagram in cache.resend(&nack, now) {
                             res.resent += 1;
-                            if !chance(link.loss, &mut rng) {
+                            if let Some(at) = channel.carry(link, now, &mut rng) {
                                 seq += 1;
-                                let at = now + one_way(&mut rng);
                                 queue.insert((at, seq), Ev::Video(datagram));
                             }
                         }
@@ -4863,12 +4977,24 @@ mod repair_sim {
             for frame in latest.lock().unwrap().drain(..) {
                 res.delivered += 1;
                 res.latency += now.saturating_duration_since(start + interval * frame.frame_id);
+                if let Some(last) = last_shown {
+                    let gap = now.saturating_duration_since(last);
+                    if gap > interval * 5 / 2 {
+                        res.stutters += 1;
+                    }
+                    res.max_gap = res.max_gap.max(gap);
+                }
+                last_shown = Some(now);
             }
-            // Keyframe requests ride the reliable control stream.
+            // Keyframe requests ride the reliable control stream: a lost one
+            // is resent after about one round trip.
             while ctrl_rx.try_recv().is_ok() {
                 res.requests += 1;
                 seq += 1;
-                queue.insert((now + one_way(&mut rng), seq), Ev::Pli);
+                let at = channel
+                    .carry(link, now, &mut rng)
+                    .unwrap_or(now + link.rtt * 3 / 2 + Duration::from_millis(5));
+                queue.insert((at, seq), Ev::Pli);
             }
             // Send the next frame; CBR VBV holds an IDR to about two frame budgets.
             if now >= next_frame && now < end {
@@ -4878,10 +5004,12 @@ mod repair_sim {
                 if repair {
                     cache.store(u64::from(frame_id), packets.clone(), now);
                 }
-                for packet in packets {
-                    if !chance(link.loss, &mut rng) {
+                // The pacer spreads a frame over about half a frame interval.
+                let count = packets.len().max(1) as f64;
+                for (index, packet) in packets.into_iter().enumerate() {
+                    let sent_at = now + (interval / 2).mul_f64(index as f64 / count);
+                    if let Some(at) = channel.carry(link, sent_at, &mut rng) {
                         seq += 1;
-                        let at = now + one_way(&mut rng);
                         queue.insert((at, seq), Ev::Video(packet));
                     }
                 }
@@ -4897,9 +5025,8 @@ mod repair_sim {
                 drain_held_video(&mut reasm, &latest, &mut sync, &counters, &events, &ctrl_tx, None);
                 for nack in reasm.nack_requests(now, retry_after) {
                     res.nacks += 1;
-                    if !chance(link.loss, &mut rng) {
+                    if let Some(at) = channel.carry(link, now, &mut rng) {
                         seq += 1;
-                        let at = now + one_way(&mut rng);
                         queue.insert((at, seq), Ev::Nack(nack));
                     }
                 }
@@ -4924,16 +5051,19 @@ mod repair_sim {
         res
     }
 
-    fn report(name: &str, link: Link, repair: bool) -> Result {
-        let r = run(&link, 4, 25_000_000, repair, fec_group());
+    fn report(name: &str, link: &Link, repair: bool) -> Result {
+        let seconds = std::env::var("VMAX_SIM_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+        let r = run(link, seconds, 25_000_000, repair, fec_group());
         let pct = 100.0 * f64::from(r.delivered) / f64::from(r.sent.max(1));
         eprintln!(
-            "{name:<10} repair={repair:<5} rtt={:>3}ms loss={:.1}% jitter={:>2}ms -> decodable {}/{} frames ({pct:.1}%), keyframe requests={}, latency={:.1}ms, nacks={}, resent={}",
+            "{name:<10} repair={repair:<5} rtt={:>3}ms loss={:.1}% jitter={:>2}ms -> decodable {}/{} frames ({pct:.1}%), stutters={}, longest gap={:.0}ms, keyframe requests={}, latency={:.1}ms, nacks={}, resent={}",
             link.rtt.as_millis(),
             link.loss * 100.0,
             link.jitter.as_millis(),
             r.delivered,
             r.sent,
+            r.stutters,
+            r.max_gap.as_secs_f64() * 1000.0,
             r.requests,
             r.latency.as_secs_f64() * 1000.0,
             r.nacks,
@@ -4942,22 +5072,36 @@ mod repair_sim {
         r
     }
 
-    fn scenarios() -> [(&'static str, Link); 4] {
+    fn scenarios() -> [(&'static str, Link); 6] {
+        let ms = Duration::from_millis;
         [
-            ("lan", Link { rtt: Duration::from_millis(2), loss: 0.0, jitter: Duration::from_micros(500) }),
-            ("internet", Link { rtt: Duration::from_millis(40), loss: 0.005, jitter: Duration::from_millis(3) }),
-            ("far", Link { rtt: Duration::from_millis(120), loss: 0.01, jitter: Duration::from_millis(10) }),
-            ("unstable", Link { rtt: Duration::from_millis(80), loss: 0.03, jitter: Duration::from_millis(15) }),
+            ("lan", Link::simple(ms(2), 0.0, Duration::from_micros(500))),
+            ("internet", Link::simple(ms(40), 0.005, ms(3))),
+            ("far", Link::simple(ms(120), 0.01, ms(10))),
+            ("unstable", Link::simple(ms(80), 0.03, ms(15))),
+            // Busy 2.4 GHz Wi-Fi at home: short loss bursts and airtime stalls.
+            (
+                "wifi24",
+                Link { rtt: ms(6), loss: 0.02, jitter: ms(4), burst: ms(8), stall_every: ms(1500), stall_len: ms(25) },
+            ),
+            // Weak 2.4 GHz signal or a crowded channel.
+            (
+                "wifi24bad",
+                Link { rtt: ms(10), loss: 0.05, jitter: ms(8), burst: ms(15), stall_every: ms(700), stall_len: ms(40) },
+            ),
         ]
     }
 
     #[test]
     #[ignore = "slow real-time simulation; run with --ignored --nocapture"]
     fn sim_report() {
+        let only = std::env::var("VMAX_SIM_ONLY").ok();
         for (name, link) in scenarios() {
+            if only.as_deref().is_some_and(|only| !only.split(',').any(|n| n == name)) {
+                continue;
+            }
             for repair in [false, true] {
-                let Link { rtt, loss, jitter } = link;
-                report(name, Link { rtt, loss, jitter }, repair);
+                report(name, &link, repair);
             }
         }
     }

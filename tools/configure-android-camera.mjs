@@ -9,6 +9,8 @@ const permissions = [
   ["uses-permission", "android.permission.CAMERA", ""],
   ["uses-feature", "android.hardware.camera", ' android:required="false"'],
   ["uses-feature", "android.hardware.camera.autofocus", ' android:required="false"'],
+  // Wi-Fi low-latency lock while streaming (VmaxLowLatencyDecoder.holdWifi).
+  ["uses-permission", "android.permission.WAKE_LOCK", ""],
 ];
 
 const missing = permissions

@@ -1,3 +1,12 @@
+## VmaX 6.2.3
+
+Focus: smooth play on 2.4 GHz Wi-Fi, for both the hosting PC and the viewer.
+
+- **Lost Wi-Fi packets are resent instead of freezing the picture.** On a home network VmaX now asks the host to resend the few packets Wi-Fi drops, which takes a few milliseconds. Before, one burst of loss (common on 2.4 GHz) meant waiting for a full-picture refresh. In testing with busy 2.4 GHz conditions, shown frames went from 91% to 99% and full-picture refreshes from 11 to 1, for about 1 ms of extra delay. Over long internet paths, where a resend costs more than it saves, VmaX keeps the previous behavior automatically.
+- **Smooth playback on Android over Wi-Fi.** The phone now plays frames at the host's steady rhythm with a small buffer sized to the link, like the Windows viewer already did. On a clean link nothing is added; when Wi-Fi bunches frames up, the phone shows them evenly instead of freezing and then skipping.
+- **Android keeps Wi-Fi awake while streaming.** Wi-Fi power saving put the phone's radio to sleep between packets, adding delay spikes. While video is on screen VmaX now holds Wi-Fi in low-latency mode.
+- **No more Wi-Fi scan hitches on Windows.** Windows scans for other networks about once a minute, freezing Wi-Fi traffic for about 100 ms each time. During a session VmaX switches Wi-Fi to media streaming mode on the hosting PC and the Windows viewer, and Windows restores the normal settings when the session ends.
+
 ## VmaX 6.2.2
 
 - **Always available no longer means always hosting.** With it on, your PC just listens quietly: no screen capture, no encoder. When your phone or another PC on your account taps Connect, the PC starts hosting, the device joins, and hosting stops again a minute after it leaves.

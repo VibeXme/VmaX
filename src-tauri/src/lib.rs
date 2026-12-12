@@ -56,6 +56,7 @@ pub mod telemetry;
 pub mod transport;
 mod vmax_relay_ice;
 pub mod wan_transport;
+mod wifi_tuning;
 
 #[cfg(target_os = "android")]
 pub mod android_jni;
