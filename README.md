@@ -68,12 +68,7 @@ Windows' own Yes/No prompts and the lock screen can't be controlled remotely. So
 
 ## How it connects
 
-```mermaid
-flowchart LR
-  PC["Your PC (host)"] <-->|"Direct, encrypted (QUIC over UDP)"| D["Phone or other PC"]
-  PC <-.->|"Only if direct fails"| R["Relay"]
-  R <-.-> D
-```
+Your PC and the other device connect straight to each other over an encrypted link (QUIC over UDP). If that fails, the traffic goes through a relay instead.
 
 Each side checks the other's certificate against a SHA-256 fingerprint, so neither trusts an unknown computer.
 
