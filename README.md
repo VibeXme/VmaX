@@ -31,13 +31,13 @@
 > Treat the invite link like a password. Whoever has the full link joins without approval and can control your PC while you're hosting.
 
 <details>
-<summary><b>Other ways to join</b></summary>
+<summary><b>Join from your own devices without a link</b></summary>
 
-| Way | What the other person does | Do you approve it? |
-| --- | --- | --- |
-| Room code | Types your 8-character code | Yes |
-| Nearby | Picks your PC from the list on the same network | Yes, for new devices |
-| Your own devices | Signs in to your VmaX account and picks your PC | No |
+1. Sign in to the same VmaX account on both devices.
+2. On your PC, open **Host** and turn on **Always available**.
+3. On the other device, open **Connect** and pick your PC.
+
+There's no code and no approval, so use a strong password for your account.
 
 </details>
 
