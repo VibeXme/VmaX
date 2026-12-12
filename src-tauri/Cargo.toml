@@ -1,6 +1,6 @@
 [package]
 name = "vmax"
-version = "6.2.5"
+version = "6.2.6"
 description = "VmaX — Ultra-low-latency P2P remote desktop and game streaming"
 authors = ["VmaX Contributors"]
 edition = "2024"
@@ -42,6 +42,7 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"
 futures-util = "0.3"
+semver = "1.0"
 bytes = "1"
 sha2 = "0.10"
 hex = "0.4"

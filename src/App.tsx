@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   ArrowRight,
   ChevronDown,
@@ -331,6 +332,23 @@ export function App() {
     telemetry.phase !== "idle" &&
     telemetry.phase !== "disconnected" &&
     telemetry.phase !== "failed";
+
+  // Looks for a new version at start and every 6 hours, but never during a session.
+  const [update, setUpdate] = useState<{ version: string; ready: boolean } | null>(null);
+  const lastUpdateCheck = useRef(-Infinity);
+  useEffect(() => {
+    if (!hasTauriRuntime() || import.meta.env.DEV || isSessionActive) return;
+    const check = () => {
+      if (performance.now() - lastUpdateCheck.current < 6 * 60 * 60_000) return;
+      void invoke<typeof update>("check_for_update").then((next) => {
+        lastUpdateCheck.current = performance.now();
+        if (next) setUpdate(next);
+      }).catch(() => { /* Offline or a session started: the next round tries again. */ });
+    };
+    const first = window.setTimeout(check, 10_000);
+    const timer = window.setInterval(check, 30 * 60_000);
+    return () => { window.clearTimeout(first); window.clearInterval(timer); };
+  }, [isSessionActive]);
 
   useEffect(() => {
     if (!canHost || !hasTauriRuntime() || !saved.devices.some((friend) => friend.role === "client")) return;
@@ -1106,6 +1124,18 @@ export function App() {
           </div>
         ))}
       </div>
+      {update && !isSessionActive && !busy && (
+        <aside role="status" className="fixed z-[60] bottom-4 left-4 max-w-[calc(100vw-2rem)] space-y-3 rounded-xl border border-zinc-700 bg-zinc-950 p-4 text-sm text-zinc-100 shadow-xl">
+          <h2 className="font-semibold">VmaX {update.version} is {update.ready ? "ready" : "available"}</h2>
+          {update.ready && <p>It starts the next time you open VmaX.</p>}
+          <div className="vmax-chip-row">
+            {update.ready
+              ? <button type="button" className="vmax-primary" onClick={() => void invoke("restart_to_update").catch((error) => setUiError(String(error)))}>Restart now</button>
+              : <button type="button" className="vmax-primary" onClick={() => void openUrl("https://github.com/VibeXme/VmaX/releases/latest").catch((error) => setUiError(String(error)))}>Download</button>}
+            <button type="button" className="vmax-secondary" onClick={() => setUpdate(null)}>Later</button>
+          </div>
+        </aside>
+      )}
       {viewerRequest && (
         <aside role="alertdialog" aria-label="Viewer wants to connect" className="fixed z-[90] bottom-4 right-4 max-w-[calc(100vw-2rem)] space-y-3 rounded-xl border border-zinc-700 bg-zinc-950 p-4 text-sm text-zinc-100 shadow-xl">
           <h2 className="font-semibold">Someone wants to connect</h2>

@@ -586,7 +586,7 @@ pub struct AppState {
     pub seq_counter: Arc<AtomicU64>,
     stream_input_paused: Arc<AtomicBool>,
     touch_gamepad: Arc<TouchGamepad>,
-    session_lifecycle: Mutex<()>,
+    pub(crate) session_lifecycle: Mutex<()>,
     active_forwarder: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     video_channel: Arc<StdMutex<Option<VideoDelivery>>>,
     #[cfg(target_os = "windows")]

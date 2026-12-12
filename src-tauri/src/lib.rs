@@ -47,6 +47,7 @@ pub mod recovery_jitter;
 mod relay_probe;
 mod relay_upgrade;
 mod turn_relay;
+mod updater;
 mod relay_usage;
 mod secret_store;
 mod cloud_sync;
@@ -604,6 +605,8 @@ pub fn run() {
             commands::account_devices,
             net::wake::wake_listen,
             net::wake::wake_device,
+            updater::check_for_update,
+            updater::restart_to_update,
             commands::account_save_settings,
             commands::account_load_settings,
             presence::identity_summary,

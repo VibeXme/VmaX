@@ -222,4 +222,4 @@ and bandwidth depend on your hosting provider.
 
 ## License
 
-Proprietary. All rights reserved.
+VmaX is free to use but not open source. See the [Licence](LICENSE.md), [Terms of Use](TERMS.md) and [Privacy Policy](PRIVACY.md).

@@ -1,3 +1,12 @@
+## VmaX 6.2.6
+
+Focus: VmaX keeps itself up to date.
+
+- **Automatic updates on Windows.** VmaX looks for a new version when it starts and every 6 hours. It downloads the update, checks it against the fingerprint GitHub publishes for the file, and uses it the next time you open VmaX. Press Restart now to switch right away.
+- **Never during a session.** VmaX doesn't check or download while you host or join, and it stops a download if a session starts.
+- **Android and Linux** show a notice with a Download button, because VmaX can't replace itself there.
+- **Get this version yourself once.** 6.2.5 and older can't update themselves, so download 6.2.6 by hand. Later versions arrive on their own.
+
 ## VmaX 6.2.5
 
 Focus: control administrator apps from anywhere, and a phone mouse that works in games.
