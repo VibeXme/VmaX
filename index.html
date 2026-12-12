@@ -165,7 +165,7 @@ footer span{margin-right:auto}
 
 <section class="band white faq"><div class="in">
  <h2>Questions</h2>
- <details><summary>Can someone join without me knowing?</summary><p>They need one of these: your invite link, your approval after using the room code, a saved device you allowed to reconnect, or your own VmaX account. Treat the invite link like a password: whoever has it can control your PC while you're hosting.</p></details>
+ <details><summary>Can someone join without me knowing?</summary><p>With the default settings they need one of these: your invite link, a saved device you allowed to reconnect, or your own VmaX account. Treat the invite link like a password: whoever has it can control your PC while you're hosting.</p></details>
  <details><summary>What can't be controlled remotely?</summary><p>Windows' own Yes/No administrator prompts and the lock screen. Someone has to answer those at the PC.</p></details>
  <details><summary>Does it work away from home?</summary><p>Yes. VmaX tries a direct connection first and falls back to a relay. For long distances you can add a free relay account, which takes about three minutes. The <a href="https://github.com/VibeXme/VmaX/blob/main/SETUP.md">setup guide</a> shows how.</p></details>
  <details><summary>Can friends play with me?</summary><p>Up to four people can join one PC, each with their own controller. The first one also gets the keyboard and mouse.</p></details>
@@ -180,10 +180,9 @@ const $=id=>document.getElementById(id);
 
 /* ---- Ways to join ---- */
 const ways=[
- ["Invite link",["On your PC, open Host and press Start Hosting.","Copy the full invite link, or show the QR code.","On the other device, open the link or tap Scan QR."],"They join right away, with no approval. Only send the link to people you trust.","host","The Host page in VmaX, with the Start Hosting button"],
- ["Room code",["On your PC, press Start Hosting and read out the 8-character code.","On the other device, open Connect and type the code.","Press Allow on your PC."],"You approve each person who joins with just the code.","connect","The Connect page in VmaX, with a box for an invite link or code"],
- ["Your own devices",["Sign in to the same VmaX account on both devices.","On your PC, turn on Always available.","On the other device, pick your PC from the list."],"No code and no approval. Your PC has to be awake with VmaX open.","host","The Host page in VmaX, with the Always available switch"],
- ["Nearby",["Put both devices on the same network.","On your PC, press Start Hosting.","On the other device, open Connect, choose Nearby and pick your PC."],"There's nothing to type. You still approve new devices on your PC.","connect","The Connect page in VmaX, with the Nearby tab"]];
+ ["Invite link",["On your PC, open Host and press Start Hosting.","Copy the invite link and send it.","On the other device, open the link."],"They join right away, with no approval. Only send the link to people you trust.","host","The Host page in VmaX, with the Start Hosting button"],
+ ["QR code",["On your PC, press Start Hosting and show the QR code.","On your phone, open Connect and tap Scan QR.","Point the camera at your PC's screen."],"The QR code is your full invite link, so anyone who scans it can join.","connect","The Connect page in VmaX, with the Scan QR button"],
+ ["Your own devices",["Sign in to the same VmaX account on both devices.","On your PC, turn on Always available.","On the other device, pick your PC from the list."],"No code and no approval, so use a strong password. Your PC has to be awake with VmaX open.","host","The Host page in VmaX, with the Always available switch"]];
 function way(i){
  [...$("seg").children].forEach((b,n)=>b.setAttribute("aria-pressed",n===i));
  const w=ways[i];$("steps").innerHTML=w[1].map(s=>`<li>${s}</li>`).join("");$("need").textContent=w[2];
