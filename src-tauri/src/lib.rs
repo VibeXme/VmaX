@@ -1,6 +1,8 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod adaptive_bitrate;
+#[cfg(target_os = "windows")]
+mod admin;
 pub mod audio;
 pub mod bitrate;
 pub mod capture;
@@ -383,8 +385,29 @@ fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
     }
 }
 
+#[tauri::command]
+fn run_as_admin_enabled() -> bool {
+    #[cfg(target_os = "windows")]
+    return admin::enabled();
+    #[cfg(not(target_os = "windows"))]
+    false
+}
+
+#[tauri::command]
+fn set_run_as_admin(enabled: bool) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    return admin::set_enabled(enabled);
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = enabled;
+        Err("Running as administrator is available on Windows.".into())
+    }
+}
+
 fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     use tauri_plugin_deep_link::DeepLinkExt;
+    #[cfg(target_os = "windows")]
+    admin::accept_forwarded_links();
     let handle = app.handle().clone();
     if let Ok(dir) = app.path().app_local_data_dir() {
         secret_store::init(dir.join("relay-secrets.bin"));
@@ -497,6 +520,11 @@ pub fn run() {
     if std::env::args_os().any(|arg| arg == nvprefs::HELPER_ARG) {
         std::process::exit(nvprefs::apply_exit_code());
     }
+    // Not under `tauri dev`, which would lose track of the relaunched process.
+    #[cfg(target_os = "windows")]
+    if !cfg!(debug_assertions) && admin::take_over_startup() {
+        return;
+    }
 
     #[cfg(target_os = "android")]
     install_crash_handler();
@@ -594,6 +622,8 @@ pub fn run() {
             presence::cloud_decide,
             autostart_enabled,
             set_autostart,
+            run_as_admin_enabled,
+            set_run_as_admin,
             set_remote_keyboard,
             set_stream_immersive,
             commands::start_host_session,

@@ -349,9 +349,13 @@ export function SettingsModal({
   const activePreset = presets.find((preset) => preset.id === activePresetId) ?? null;
   const [autostart, setAutostart] = useState(false);
   const [autostartError, setAutostartError] = useState("");
+  const isWindows = /Windows/i.test(navigator.userAgent);
+  const [runAsAdmin, setRunAsAdmin] = useState(true);
+  const [runAsAdminError, setRunAsAdminError] = useState("");
   useEffect(() => {
     if (open && desktop) void invoke<boolean>("autostart_enabled").then(setAutostart).catch(() => {});
-  }, [open, desktop]);
+    if (open && isWindows) void invoke<boolean>("run_as_admin_enabled").then(setRunAsAdmin).catch(() => {});
+  }, [open, desktop, isWindows]);
   const [activeTab, setActiveTab] = useState<SettingsTab>("video");
   const [turnTesting, setTurnTesting] = useState(false);
   const [turnTestResult, setTurnTestResult] = useState<string | null>(null);
@@ -732,6 +736,18 @@ export function SettingsModal({
                     </SettingRow>
                   ) : (
                     <p>Autostart is available on desktop.</p>
+                  )}
+                  {isWindows && (
+                    <SettingRow title="Run as administrator" hint="Lets people you host control Task Manager and other administrator apps. Windows asks each time VmaX starts. Applies next time you open VmaX.">
+                      <input type="checkbox" aria-label="Run as administrator" checked={runAsAdmin}
+                        onChange={(event) => {
+                          const enabled = event.target.checked;
+                          setRunAsAdminError("");
+                          void invoke("set_run_as_admin", { enabled }).then(() => setRunAsAdmin(enabled))
+                            .catch((error) => setRunAsAdminError(String(error)));
+                        }} />
+                      {runAsAdminError && <span role="alert">{runAsAdminError}</span>}
+                    </SettingRow>
                   )}
                 </div>
               </>

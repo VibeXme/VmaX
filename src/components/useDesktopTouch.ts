@@ -7,6 +7,9 @@ type Touch = StreamPoint & { x: number; y: number };
 const DRAG_THRESHOLD = 6;
 const RIGHT_CLICK_DELAY = 500;
 const DOUBLE_TAP_DELAY = 300;
+// Games poll the mouse once a frame and miss a press and release sent together.
+const CLICK_MS = 40;
+const RELATIVE_SPEED = 1.5;
 
 export function useDesktopTouch(
   enabled: boolean,
@@ -15,6 +18,8 @@ export function useDesktopTouch(
   dispatch: (input: RemoteInputPayload) => void,
   nextTapId: () => number,
   cancelFocus: () => void,
+  /** True while the host needs mouse movement instead of positions (games, mouse lock). */
+  isRelative: () => boolean,
 ) {
   const touches = useRef(new Map<number, Touch>());
   const start = useRef<Touch | null>(null);
@@ -29,9 +34,23 @@ export function useDesktopTouch(
   const moved = useRef(false);
   const dragGesture = useRef(false);
   const cursorMotion = useRef(false);
+  const relativeX = useRef(0);
+  const relativeY = useRef(0);
 
-  const send = (point: StreamPoint, action: TouchAction, tapId = 0) =>
-    dispatch({ kind: "touch_pointer", xNorm: point.xNorm, yNorm: point.yNorm, action, tapId });
+  const relative = () => mode === "trackpad" && isRelative();
+
+  const send = (point: StreamPoint, action: TouchAction, tapId = 0) => {
+    if (!relative()) {
+      dispatch({ kind: "touch_pointer", xNorm: point.xNorm, yNorm: point.yNorm, action, tapId });
+      return;
+    }
+    const button = action === "context" ? 2 : 0;
+    if (action !== "up") dispatch({ kind: "mouse_button", button, pressed: true });
+    if (action === "up") dispatch({ kind: "mouse_button", button, pressed: false });
+    else if (action !== "down") {
+      window.setTimeout(() => dispatch({ kind: "mouse_button", button, pressed: false }), CLICK_MS);
+    }
+  };
 
   useEffect(() => {
     const cancel = () => {
@@ -49,6 +68,8 @@ export function useDesktopTouch(
       scrollY.current = 0;
       lastTap.current = 0;
       cursorMotion.current = false;
+      relativeX.current = 0;
+      relativeY.current = 0;
     };
     window.addEventListener("blur", cancel);
     window.addEventListener("resize", cancel);
@@ -108,11 +129,14 @@ export function useDesktopTouch(
       window.clearTimeout(hold.current);
       moved.current = true;
       start.current = null;
-      cursor.current = {
+      if (relative()) {
+        relativeX.current += (touch.x - origin.x) * RELATIVE_SPEED;
+        relativeY.current += (touch.y - origin.y) * RELATIVE_SPEED;
+      } else cursor.current = {
         xNorm: clamp(cursor.current.xNorm + (touch.x - origin.x) / scale),
         yNorm: clamp(cursor.current.yNorm + (touch.y - origin.y) / scale),
       };
-      cursorMotion.current = true;
+      cursorMotion.current = !relative();
     } else if (start.current || drag.current) {
       if (start.current && !drag.current) {
         if (Math.hypot(touch.x - start.current.x, touch.y - start.current.y) < DRAG_THRESHOLD) return;
@@ -127,6 +151,10 @@ export function useDesktopTouch(
           yNorm: Math.max(0, Math.min(1, point.yNorm + (touch.y - previous.y) / scale)),
         };
         drag.current = cursor.current;
+        if (relative()) {
+          relativeX.current += (touch.x - previous.x) * RELATIVE_SPEED;
+          relativeY.current += (touch.y - previous.y) * RELATIVE_SPEED;
+        }
       } else {
         drag.current = point;
       }
@@ -137,7 +165,14 @@ export function useDesktopTouch(
     if (frame.current !== undefined) return;
     frame.current = window.requestAnimationFrame(() => {
       frame.current = undefined;
-      if (drag.current) send(drag.current, "drag");
+      const dx = Math.trunc(relativeX.current);
+      const dy = Math.trunc(relativeY.current);
+      if (dx || dy) {
+        relativeX.current -= dx;
+        relativeY.current -= dy;
+        dispatch({ kind: "mouse_move_rel", dx, dy });
+      }
+      if (drag.current && !relative()) send(drag.current, "drag");
       if (cursorMotion.current) {
         cursorMotion.current = false;
         dispatch({ kind: "mouse_move_abs", ...cursor.current });

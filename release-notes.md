@@ -1,3 +1,15 @@
+## VmaX 6.2.5
+
+Focus: control administrator apps from anywhere, and a phone mouse that works in games.
+
+- **VmaX now starts as administrator on Windows.** Windows ignores remote clicks on administrator windows such as Task Manager unless VmaX is an administrator too. Windows asks each time VmaX starts; choose No and VmaX opens normally. Turn it off in Settings with "Run as administrator".
+- **What that means for sharing.** While VmaX runs as administrator, anyone you let control this PC can control administrator apps too. Only share invites with people you trust. Windows' own Yes/No prompts and the lock screen still have to be answered at the PC.
+- **Android trackpad in games.** Swiping now sends real mouse movement when a game hides its pointer, so the camera keeps turning instead of stopping at the screen edge. Taps are held long enough for games to notice.
+- **Left and Right mouse buttons on Android.** Hold one while sliding another finger to drag, or to aim and shoot.
+- **The crosshair button works on Android.** It switches the trackpad to game-style movement.
+
+The phone changes were tested with simulated touches, not yet on a real phone.
+
 ## VmaX 6.2.4
 
 Focus: fewer visible hitches on 2.4 GHz Wi-Fi, for PC and Android viewers.

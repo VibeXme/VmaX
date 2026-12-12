@@ -429,6 +429,10 @@ export function StreamViewer({
   const keyboardCaptured = useRef(false);
   const captureRequest = useRef(0);
   const pressedMouse = useRef(new Set<number>());
+  // Phones have no pointer lock: this sends the trackpad as movement instead.
+  const [relativeMouse, setRelativeMouse] = useState(false);
+  const relativeMouseRef = useRef(relativeMouse);
+  relativeMouseRef.current = relativeMouse;
   // A game on the host hid its cursor, so the next click should lock ours.
   const remoteCursorHidden = useRef(false);
   const autoLocked = useRef(false);
@@ -720,11 +724,16 @@ export function StreamViewer({
     (input: RemoteInputPayload) => {
       if (input.kind === "touch_pointer" || input.kind === "mouse_move_abs")
         showTouchCursor(input);
+      else if (input.kind === "mouse_move_rel" && touchCursorRef.current) touchCursorRef.current.hidden = true;
       const motion =
         input.kind === "mouse_move_abs" ||
+        input.kind === "mouse_move_rel" ||
         (input.kind === "touch_pointer" && input.action === "drag");
       if (motion && pendingMotion.current?.input.kind === input.kind) {
-        pendingMotion.current.input = input;
+        const queued = pendingMotion.current.input;
+        pendingMotion.current.input = input.kind === "mouse_move_rel" && queued.kind === "mouse_move_rel"
+          ? { ...input, dx: queued.dx + input.dx, dy: queued.dy + input.dy }
+          : input;
         return;
       }
       const next = { input };
@@ -736,6 +745,7 @@ export function StreamViewer({
     },
     [showTouchCursor],
   );
+  const isRelativeMouse = useCallback(() => relativeMouseRef.current || remoteCursorHidden.current, []);
   const desktopTouch = useDesktopTouch(
     desktopTouchEnabled,
     mouseMode,
@@ -743,7 +753,12 @@ export function StreamViewer({
     sendDesktopTouch,
     nextTap,
     cancelFocus,
+    isRelativeMouse,
   );
+  const mouseButtonsVisible = desktopTouchEnabled && mouseMode === "trackpad";
+  useEffect(() => {
+    if (!mouseButtonsVisible) releaseMouse();
+  }, [mouseButtonsVisible, releaseMouse]);
 
   useEffect(() => {
     if (!desktopTouchEnabled) {
@@ -1833,6 +1848,42 @@ export function StreamViewer({
         />
       )}
 
+      {mouseButtonsVisible && (
+        <div
+          role="group"
+          aria-label="Mouse buttons"
+          className="absolute right-4 bottom-4 z-20 flex gap-2 pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)]"
+        >
+          {([[0, "Left"], [2, "Right"]] as const).map(([button, label]) => {
+            const release = () => {
+              if (pressedMouse.current.delete(button))
+                void dispatchRemoteInput({ kind: "mouse_button", button, pressed: false });
+            };
+            return (
+              <button
+                key={button}
+                type="button"
+                aria-label={`${label} mouse button`}
+                className="h-14 w-20 touch-none rounded-xl border border-white/30 bg-zinc-950/50 text-xs font-medium text-white active:bg-sky-700/70"
+                onPointerDown={(event) => {
+                  event.preventDefault();
+                  event.currentTarget.setPointerCapture(event.pointerId);
+                  if (pressedMouse.current.has(button)) return;
+                  pressedMouse.current.add(button);
+                  void dispatchRemoteInput({ kind: "mouse_button", button, pressed: true });
+                }}
+                onPointerUp={release}
+                onPointerCancel={release}
+                onLostPointerCapture={release}
+                onContextMenu={(event) => event.preventDefault()}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       {connected && editingController && !settingsOpen && (
         <ControllerEditor
           initial={controllerLayout}
@@ -1921,8 +1972,17 @@ export function StreamViewer({
                 type="button"
                 aria-label="Toggle FPS mouse lock"
                 title="Relative mouse for games"
-                aria-pressed={pointerLocked}
-                onClick={handleTogglePointerLock}
+                aria-pressed={androidClient ? relativeMouse : pointerLocked}
+                onClick={() => {
+                  if (!androidClient) {
+                    void handleTogglePointerLock();
+                    return;
+                  }
+                  if (gaming) toggleController();
+                  setMouseMode("trackpad");
+                  setRelativeMouse(!relativeMouse);
+                  closeOverlay();
+                }}
               >
                 <Crosshair size={20} />
               </button>

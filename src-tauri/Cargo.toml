@@ -1,6 +1,6 @@
 [package]
 name = "vmax"
-version = "6.2.4"
+version = "6.2.5"
 description = "VmaX — Ultra-low-latency P2P remote desktop and game streaming"
 authors = ["VmaX Contributors"]
 edition = "2024"
@@ -91,6 +91,7 @@ windows = { version = "0.62", features = [
     "Win32_Media",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
+    "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Com_StructuredStorage",

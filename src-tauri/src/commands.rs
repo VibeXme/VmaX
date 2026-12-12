@@ -2924,12 +2924,7 @@ pub async fn restart_as_administrator(
 ) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::Win32::UI::{
-            Shell::{IsUserAnAdmin, ShellExecuteW},
-            WindowsAndMessaging::SW_SHOWNORMAL,
-        };
-        use windows::core::{PCWSTR, w};
+        use windows::Win32::UI::Shell::IsUserAnAdmin;
         let _lifecycle = state.session_lifecycle.lock().await;
         if state.active_tx.lock().await.is_some() {
             return Err("End the current session before restarting VmaX.".into());
@@ -2937,28 +2932,10 @@ pub async fn restart_as_administrator(
         if unsafe { IsUserAnAdmin() }.as_bool() {
             return Err("VmaX is already running as administrator.".into());
         }
-        let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-        let result = tokio::task::spawn_blocking(move || {
-            let path: Vec<_> = exe.as_os_str().encode_wide().chain([0]).collect();
-            let args: Vec<_> = format!("--wait-for-vmax={}", std::process::id())
-                .encode_utf16()
-                .chain([0])
-                .collect();
-            unsafe {
-                ShellExecuteW(
-                    None,
-                    w!("runas"),
-                    PCWSTR(path.as_ptr()),
-                    PCWSTR(args.as_ptr()),
-                    PCWSTR::null(),
-                    SW_SHOWNORMAL,
-                )
-            }
-            .0 as isize
-        })
-        .await
-        .map_err(|error| error.to_string())?;
-        if result <= 32 {
+        let started = tokio::task::spawn_blocking(|| crate::admin::relaunch(&[]))
+            .await
+            .map_err(|error| error.to_string())?;
+        if !started {
             return Err(
                 "Windows could not start VmaX as administrator, or approval was declined.".into(),
             );
