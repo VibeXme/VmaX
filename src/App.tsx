@@ -42,6 +42,7 @@ import { AdminConsole } from "./components/AdminConsole";
 import { StreamPreview } from "./components/StreamPreview";
 import { measureRefreshHz, recommendPreset, type EncoderGpu, type Recommendation } from "./config/recommend";
 import { loadLocalAvatar, saveLocalAvatar } from "./lib/avatar";
+import { copyDiagnostics } from "./lib/diagnostics";
 import {
   BASE_THEMES,
   PRESETS,
@@ -357,6 +358,12 @@ export function App() {
   const [logs, setLogs] = useState<PacketLogEntry[]>([]);
   const [playerNotices, setPlayerNotices] = useState<{ id: number; text: string; expires: number }[]>([]);
   const [uiError, setUiError] = useState<string | null>(null);
+  const [reportCopied, setReportCopied] = useState(false);
+  // The error, this PC and the end of the log, ready to paste to whoever helps.
+  const copyErrorReport = async (error: string) => {
+    const report = hasTauriRuntime() ? await invoke<string>("error_report", { error }).catch(() => error) : error;
+    setReportCopied(await copyDiagnostics(report));
+  };
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState<SavedConnections>(EMPTY_SAVED);
   const [account, setAccount] = useState<SyncStatus | null>(null);
@@ -507,6 +514,7 @@ export function App() {
       setUpdateInstalling(false);
     }
   }
+  useEffect(() => setReportCopied(false), [uiError, telemetry.last_error]);
   const restartToUpdate = () => void invoke("restart_to_update").catch((error) => setUiError(String(error)));
   useEffect(() => {
     if (!hasTauriRuntime() || import.meta.env.DEV || isStreaming || !autoUpdate) return;
@@ -1820,7 +1828,14 @@ export function App() {
                 />
               )}
               {busy && <p role="status" className="vmax-status">Connecting…</p>}
-              {(uiError || telemetry.last_error) && <p role="alert" className="vmax-error">{uiError ?? telemetry.last_error}</p>}
+              {(uiError || telemetry.last_error) && (
+                <div className="vmax-error-row">
+                  <p role="alert" className="vmax-error">{uiError ?? telemetry.last_error}</p>
+                  <button type="button" className="vmax-secondary" onClick={() => void copyErrorReport(uiError ?? telemetry.last_error ?? "")}>
+                    {reportCopied ? "Copied" : "Copy error report"}
+                  </button>
+                </div>
+              )}
               {isSessionActive && <button type="button" className="vmax-secondary" disabled={busy} onClick={() => void handleStop()}><Square size={14} /> Disconnect</button>}
               {lastJoin && !isSessionActive && (!('fingerprint' in lastJoin) || savedHosts.some((host) => host.fingerprint === lastJoin.fingerprint)) && (
                 <button type="button" className="vmax-secondary" disabled={busy} onClick={rejoinLastStream}>Rejoin last stream</button>

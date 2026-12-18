@@ -3345,6 +3345,57 @@ pub async fn list_encoder_gpus() -> serde_json::Value {
     serde_json::json!([])
 }
 
+/// What to send when hosting or viewing fails: the error, this PC, and the end of this run's log.
+#[tauri::command]
+pub async fn error_report(app: AppHandle, error: String) -> String {
+    let mut lines = vec![
+        "VmaX error report".to_string(),
+        format!("  version    {}", app.package_info().version),
+        format!("  system     {}", system_name()),
+    ];
+    #[cfg(target_os = "linux")]
+    {
+        let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        lines.push(format!(
+            "  desktop    {} ({})",
+            env("XDG_CURRENT_DESKTOP").unwrap_or_else(|| "unknown".into()),
+            if env("WAYLAND_DISPLAY").is_some() { "Wayland".into() } else { env("XDG_SESSION_TYPE").unwrap_or_else(|| "X11".into()) }
+        ));
+        if std::env::var_os("APPIMAGE").is_some() {
+            lines.push("  package    AppImage".into());
+        }
+    }
+    let gpus = list_encoder_gpus().await;
+    let names: Vec<&str> = gpus.as_array().into_iter().flatten().filter_map(|gpu| gpu["name"].as_str()).collect();
+    if !names.is_empty() {
+        lines.push(format!("  graphics   {}", names.join(", ")));
+    }
+    lines.push(String::new());
+    lines.push(format!("Error: {}", error.trim()));
+    #[cfg(desktop)]
+    {
+        let tail = crate::session_log::tail(40);
+        if !tail.is_empty() {
+            lines.push(String::new());
+            lines.push(format!("Log ({}):", crate::session_log::path().display()));
+            lines.push(tail);
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
+/// The operating system and its version, as "Arch Linux" or "Windows 10.0.26100".
+fn system_name() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+        if let Some(name) = release.lines().find_map(|line| line.strip_prefix("PRETTY_NAME=")) {
+            return name.trim_matches('"').to_string();
+        }
+    }
+    std::env::consts::OS.to_string()
+}
+
 #[tauri::command]
 pub async fn prepare_internet(
     app: AppHandle,

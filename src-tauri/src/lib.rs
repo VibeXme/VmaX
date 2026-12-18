@@ -323,10 +323,11 @@ fn install_crash_handler() {
     std::panic::set_hook(Box::new(|info| {
         use std::fs::File;
         use std::io::Write;
-        use std::path::PathBuf;
-        let mut path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
-        path.pop();
-        path.push("crash.log");
+        // Where get_crash_log reads it. Next to the program it could not be written: /usr/bin
+        // and the AppImage's own folder are read-only.
+        let dir = session_log::dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("crash.log");
         if let Ok(mut file) = File::create(&path) {
             let _ = writeln!(file, "=== VmaX Crash Report ===");
             let _ = writeln!(file, "Time: {}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"));
@@ -648,6 +649,83 @@ fn load_library(path: &std::path::Path, global: bool) -> bool {
     !unsafe { libc::dlopen(name.as_ptr(), mode) }.is_null()
 }
 
+/// This run's log, written beside the crash log so a person can send it after a failure.
+#[cfg(desktop)]
+pub(crate) mod session_log {
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    /// Enough for a long session at the default level; past it the file stops growing.
+    const MAX_BYTES: u64 = 20 * 1024 * 1024;
+
+    /// The same folder as crash.log: %TEMP%\VmaX on Windows, $TMPDIR/VmaX elsewhere.
+    pub fn dir() -> PathBuf {
+        std::env::temp_dir().join("VmaX")
+    }
+
+    pub fn path() -> PathBuf {
+        dir().join("vmax.log")
+    }
+
+    pub struct File {
+        file: std::fs::File,
+        written: u64,
+    }
+
+    impl Write for File {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.written < MAX_BYTES {
+                self.file.write_all(bytes)?;
+                self.written += bytes.len() as u64;
+            }
+            // Past the cap the line is dropped, never the program's other output.
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.file.flush()
+        }
+    }
+
+    /// Starts this run's log and keeps the last run's as vmax-previous.log.
+    pub fn open() -> Option<File> {
+        let path = path();
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        let _ = std::fs::rename(&path, path.with_file_name("vmax-previous.log"));
+        let file = std::fs::File::create(&path).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        Some(File { file, written: 0 })
+    }
+
+    /// The last `lines` lines of this run's log.
+    pub fn tail(lines: usize) -> String {
+        let text = std::fs::read(path()).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default();
+        let all: Vec<&str> = text.lines().collect();
+        all[all.len().saturating_sub(lines)..].join("\n")
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn the_log_stops_growing_at_its_cap() {
+            use std::io::Write;
+            let dir = std::env::temp_dir().join(format!("vmax-log-test-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("log");
+            let mut log = super::File { file: std::fs::File::create(&path).unwrap(), written: super::MAX_BYTES - 4 };
+            assert_eq!(log.write(b"first\n").unwrap(), 6);
+            assert_eq!(log.write(b"second\n").unwrap(), 7, "a full log still takes the line");
+            log.flush().unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\n");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "linux")]
@@ -694,11 +772,22 @@ pub fn run() {
     #[cfg(target_os = "windows")]
     disable_power_throttling();
 
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .try_init();
+    let filter = || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    #[cfg(desktop)]
+    let _ = match session_log::open() {
+        // Also into a file, so a failed host or view can be sent without a terminal.
+        Some(file) => {
+            use tracing_subscriber::fmt::writer::MakeWriterExt;
+            tracing_subscriber::fmt()
+                .with_env_filter(filter())
+                .with_ansi(false)
+                .with_writer(std::io::stderr.and(std::sync::Mutex::new(file)))
+                .try_init()
+        }
+        None => tracing_subscriber::fmt().with_env_filter(filter()).try_init(),
+    };
+    #[cfg(not(desktop))]
+    let _ = tracing_subscriber::fmt().with_env_filter(filter()).try_init();
 
     // Keeps NVIDIA clocks up so NVENC holds 60 FPS on a quiet desktop.
     #[cfg(target_os = "windows")]
@@ -839,6 +928,7 @@ pub fn run() {
             commands::get_opus_plc_stats,
             commands::get_crash_log,
             commands::get_startup_log,
+            commands::error_report,
         ])
         .build(tauri_context::get());
 

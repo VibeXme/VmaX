@@ -296,6 +296,9 @@ html.vmax-native-video .vmax-stream {
   overflow-wrap: anywhere;
 }
 
+.vmax-error-row { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.vmax-error-row .vmax-error { align-self: stretch; }
+
 /* Grouped settings list: label on the left, control on the right. */
 .vmax-group {
   display: grid;
