@@ -1,0 +1,26 @@
+name: Copy the update for older apps
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: v7.11.1
+      FROM: VibeXme/Desklasso
+    steps:
+      - name: Copy the release older apps look for
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then echo "$TAG is already here."; exit 0; fi
+          mkdir files && cd files
+          gh release download "$TAG" --repo "$FROM" --pattern 'VmaX*' --pattern PKGBUILD --pattern vmax.install
+          for name in VmaX.exe VmaX-Setup.exe VmaX-Android-arm64.apk VmaX-Linux-x86_64.AppImage VmaX-Linux-amd64.deb VmaX-Linux-x86_64.rpm; do test -s "$name"; done
+          gh api "repos/$FROM/releases/tags/$TAG" --jq '.assets[] | "\(.digest | ltrimstr("sha256:"))  \(.name)"' | grep -E '  (VmaX|PKGBUILD|vmax\.install)' | sha256sum --check --strict
+          gh release create "$TAG" * --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest --title "Desklasso 7.11.1" --notes "VmaX and Rigloop are now called Desklasso. This is the update for older versions. Newer versions are at https://github.com/VibeXme/Desklasso/releases"
